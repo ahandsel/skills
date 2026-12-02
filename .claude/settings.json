@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "allow": [
+      "Bash(pnpm index:*)",
+      "Bash(pnpm lint-code:*)",
+      "Bash(pnpm lint-md:*)",
+      "Bash(pnpm lint:*)",
+      "Bash(zsh scripts/index.sh:*)"
+    ],
+    "ask": [
+      "Bash(bash scripts/setup-pre-commit.sh:*)",
+      "Bash(gh issue close:*)",
+      "Bash(gh issue comment:*)",
+      "Bash(gh issue create:*)",
+      "Bash(gh issue edit:*)",
+      "Bash(gh pr close:*)",
+      "Bash(gh pr comment:*)",
+      "Bash(gh pr create:*)",
+      "Bash(gh pr edit:*)",
+      "Bash(gh pr merge:*)",
+      "Bash(gh pr review:*)",
+      "Bash(git -C * push:*)",
+      "Bash(git push --force *)",
+      "Bash(git push --force-with-lease *)",
+      "Bash(git push -f *)",
+      "Bash(git push:*)",
+      "Bash(git push)",
+      "Bash(pnpm setup-pre-commit:*)"
+    ],
+    "deny": [
+      "Bash(rm -rf /*)",
+      "Bash(rm -rf ~)",
+      "Bash(rm -rf ~/*)",
+      "Read(./**/.env*)",
+      "Read(.env)",
+      "Read(.env.local)"
+    ]
+  },
+  "skills": {
+    "directory": "."
+  }
+}
