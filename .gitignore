@@ -1,0 +1,35 @@
+# Temp files
+temp.*
+temp-*
+.temp
+
+# Private files
+private/
+.secrets
+
+# Dependencies
+node_modules/
+
+# npm/yarn/pnpm caches
+.npm
+.pnpm-store/
+
+# Lint caches
+.eslintcache
+
+# npm pack output
+*.tgz
+
+# Build outputs
+dist
+
+# dotenv
+.env
+.env.*
+!.env.example
+
+# Claude Code local settings
+.claude/settings.local.json
+
+# macOS
+.DS_Store
