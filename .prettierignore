@@ -1,0 +1,5 @@
+# pnpm
+pnpm-lock.yaml
+
+# .claude/skills is a symlink to the repo root; Prettier would format every file twice through it.
+.claude/skills
