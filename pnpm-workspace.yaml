@@ -1,0 +1,16 @@
+# Configure pnpm settings for the workspace
+
+# Enforce the package.json "engines" field on install.
+engineStrict: true
+
+# Delay installing published versions to reduce security risk.
+minimumReleaseAge: 4320 # Three-day buffer for security updates.
+
+overrides:
+  # Security floors for `pnpm audit` advisories that no release of the requesting package fixes yet.
+  # Each key carries a version range, so it rewrites only a request whose range lies entirely inside that vulnerable range, and a parent that already asks for a fixed release keeps its own resolution.
+  # Remove an entry once no parent in pnpm-lock.yaml requests a vulnerable range, and confirm with `pnpm audit` after removing it.
+
+  # katex before 0.18.2 (GHSA-238p-pmpm-9mq7): micromark-extension-math 3.1.0 (through markdownlint) asks for ^0.16.0, and no 0.16 release carries the fix.
+  # markdownlint imports only the `math` syntax extension, so KaTeX loads through the package entry point but is never called.
+  'katex@<0.18.2': ^0.18.2
