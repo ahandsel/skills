@@ -91,13 +91,12 @@ The lint tooling needs Node.js 24 or later and pnpm 11 or later.
 pnpm install
 ```
 
-| Command                 | What it does                                                       |
-| ----------------------- | ------------------------------------------------------------------ |
-| `pnpm index`            | List the `pnpm` scripts in `package.json`                          |
-| `pnpm lint`             | Run `lint-code`, then `lint-md`, and fail when either one fails    |
-| `pnpm lint-code`        | Format every file with Prettier                                    |
-| `pnpm lint-md`          | Lint and fix every Markdown file with markdownlint-cli2            |
-| `pnpm setup-pre-commit` | Install a git pre-commit hook that runs `pnpm lint` before commits |
+| Command          | What it does                                                    |
+| ---------------- | --------------------------------------------------------------- |
+| `pnpm index`     | List the `pnpm` scripts in `package.json`                       |
+| `pnpm lint`      | Run `lint-code`, then `lint-md`, and fail when either one fails |
+| `pnpm lint-code` | Format every file with Prettier                                 |
+| `pnpm lint-md`   | Lint and fix every Markdown file with markdownlint-cli2         |
 
 The [lint workflow](.github/workflows/lint.yaml) runs `pnpm lint` on pull requests and on pushes to `main`.
 It fails when the lint step changes a tracked file, so run `pnpm lint` locally and commit the result.

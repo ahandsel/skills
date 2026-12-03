@@ -9,7 +9,6 @@
       "Bash(zsh scripts/index.sh:*)"
     ],
     "ask": [
-      "Bash(bash scripts/setup-pre-commit.sh:*)",
       "Bash(gh issue close:*)",
       "Bash(gh issue comment:*)",
       "Bash(gh issue create:*)",
@@ -25,8 +24,7 @@
       "Bash(git push --force-with-lease *)",
       "Bash(git push -f *)",
       "Bash(git push:*)",
-      "Bash(git push)",
-      "Bash(pnpm setup-pre-commit:*)"
+      "Bash(git push)"
     ],
     "deny": [
       "Bash(rm -rf /*)",

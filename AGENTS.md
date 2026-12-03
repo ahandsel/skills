@@ -58,14 +58,13 @@ When you add a `package.json` script or a helper script, classify it into one of
 
 ## Commands
 
-| Command                 | What it does                                                       |
-| ----------------------- | ------------------------------------------------------------------ |
-| `pnpm install`          | Install the lint tooling                                           |
-| `pnpm index`            | List the `pnpm` scripts in `package.json`                          |
-| `pnpm lint`             | Run `lint-code`, then `lint-md`, and fail when either one fails    |
-| `pnpm lint-code`        | Format every file with Prettier                                    |
-| `pnpm lint-md`          | Lint and fix every Markdown file with markdownlint-cli2            |
-| `pnpm setup-pre-commit` | Install a git pre-commit hook that runs `pnpm lint` before commits |
+| Command          | What it does                                                    |
+| ---------------- | --------------------------------------------------------------- |
+| `pnpm install`   | Install the lint tooling                                        |
+| `pnpm index`     | List the `pnpm` scripts in `package.json`                       |
+| `pnpm lint`      | Run `lint-code`, then `lint-md`, and fail when either one fails |
+| `pnpm lint-code` | Format every file with Prettier                                 |
+| `pnpm lint-md`   | Lint and fix every Markdown file with markdownlint-cli2         |
 
 Run `pnpm lint` before every commit and review the diff it leaves.
 
@@ -79,8 +78,6 @@ Run `pnpm lint` before every commit and review the diff it leaves.
   * `markdownlint-rule-search-replace` replaces curly quotes, en dashes, em dashes, non-breaking spaces, and the object replacement character.
   * `markdownlint-rule-relative-links` fails on a relative link whose target does not exist.
 * `.claude/.markdownlint-cli2.jsonc` extends the root config and turns off the relative-link check inside `.claude/`.
-* The pre-commit hook from `pnpm setup-pre-commit` runs `pnpm lint` and blocks the commit when it fails.
-  The hook does not stage the fixes it makes, so review and stage them before you commit again.
 * `.github/workflows/lint.yaml` runs `pnpm lint` on pull requests and on pushes to `main`, and fails when the lint step changes a tracked file.
 
 
