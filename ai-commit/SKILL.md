@@ -1,0 +1,272 @@
+---
+name: ai-commit
+description: Draft and apply commit messages from git changes, following the repository's commit style guide or the bundled emoji default. Use when the user asks to commit changes (--auto for no questions), or to reword commit messages (--head for all unpushed commits, --commit <hash> for one past commit).
+---
+
+# AI commit message drafter
+
+Draft commit titles and messages from git changes and apply them, following the repository's commit style guide.
+
+Every run follows the same loop: **gather** context with a script, **draft** the message file or plan file, **validate** it with a script, then **apply** with a script.
+Do not hand-roll git sequences the scripts already cover.
+Run every command from the repository root.
+`<skill-dir>` is the folder that holds this `SKILL.md`.
+
+
+## Helper scripts
+
+Each script supports `--help`.
+
+| Script                            | Role                                                                                                                              |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| [`gather-commit-context.mjs`][]   | Read-only. Bundles style guide, diffs, and reword checks into one payload. Supports `--max-diff-lines` for small context windows. |
+| [`validate-commit-message.mjs`][] | Checks a message file against the style guide before any write.                                                                   |
+| [`apply-commit.mjs`][]            | Stages files and commits one group, or rewords existing commits (message only).                                                   |
+| [`apply-commit-plan.mjs`][]       | Validates a multi-commit plan JSON against the style guide and grouping rules (`--dry-run`), then applies it. Used by `--auto`.   |
+
+
+## Style guide
+
+The scripts resolve one commit style guide, and every draft follows it:
+
+* If the repository tracks a file named `repo-commit-style-guide.md`, the scripts use it.
+  When several exist, they prefer the one at the repository root, then the one under `docs/`.
+* Otherwise, they use the bundled [default-commit-style-guide.md][]: an emoji, a title of 50 characters or fewer, and a body of `-` bullets.
+
+The validator reads the allowed emoji from the backticked bullets under the guide's emoji heading (for example, `## Commit type emoji guide`).
+To change the emoji set or the drafting rules, add a `repo-commit-style-guide.md` to the repository; copy the default guide as a starting point.
+A repository guide that lists no emoji falls back to the default emoji list.
+The validator always checks the title length (50 characters or fewer), the trailing period, and the `-` bullet body, whatever the guide says.
+
+
+## File formats
+
+Write each draft to a file before validate and apply.
+Store draft files outside the repository (for example, in `/tmp/ai-commit/`), so they never show up as changed files in the working tree.
+[message-file-format.md][] holds the message file template and the plan JSON format.
+[reword-procedure.md][] holds the reword safety checks and failure recovery steps.
+
+
+## Shared steps
+
+These steps apply to every branch unless a branch says otherwise.
+
+1. **Gather.** Run `gather-commit-context.mjs` for the active mode (see branches below).
+   Done when the payload prints and every prerequisite check in it reports ok.
+2. **Draft.** Write one message file per commit, or one plan JSON for `--auto` with several commits, from the gathered payload and any user notes.
+   Follow the [drafting rules][drafting-rules] and the resolved style guide.
+   Done when every in-scope change is covered by a draft.
+3. **Validate.** For message files, run `validate-commit-message.mjs --file <path>` on each file.
+   For a plan file, run `apply-commit-plan.mjs --dry-run <plan>`; the dry run checks both the grouping and the message style.
+   Done when every run exits 0.
+4. **Apply.** Run the apply command for the active branch.
+   Done when the command exits 0 and the completion criterion for the branch is met.
+
+If any script exits non-zero, stop and report its `❌` lines; do not retry with different flags.
+If a reword rebase fails, follow the failure recovery steps in [reword-procedure.md][].
+If the run stashed local changes, restore them before you stop (see [Stash and restore][stash-and-restore]).
+
+
+## Stash and restore
+
+A reword needs a clean working tree and index, so local changes make the `clean-working-tree` check fail.
+`--head`, `--auto --head`, and `--auto --commit` stash local changes before the gather step and restore them at the end of the run.
+Plain `--commit` does not stash, and stops on the failed check instead.
+
+All worktrees of a repository share one stash list, so another session can add or remove an entry while this run is going.
+A bare `git stash pop` takes whichever entry is on top, and that entry may belong to the other session.
+So give the stash a unique tag, record its SHA, apply it by that SHA, and then drop only that entry.
+Shell variables do not carry over from one command to the next, so copy the SHA from the stash output into each later command.
+"Restore the stash" in this skill means the restore step and then the drop step.
+
+1. **Stash.** Before the gather step, run `git status --porcelain`.
+   If it prints nothing, skip all three steps.
+   Otherwise, stash every change, including untracked files, under a unique tag, and print the new entry:
+
+   ```bash
+   tag="ai-commit-$(git branch --show-current)-$(date -u +%Y%m%dT%H%M%SZ)"
+   git stash push -u -m "$tag" && git stash list --format='%H %gs' | grep -F -- "$tag"
+   ```
+
+   The last command prints one line: the full SHA of the new entry, and then its message, which ends with the tag.
+   Done when `git status --porcelain` prints nothing and you have recorded the SHA and the tag.
+   If the last command prints no line or more than one line, stop and report its output.
+
+2. **Restore.** After the apply step, apply the entry by its SHA.
+   Also restore it whenever the run stops after the stash step, for example on a failed check, a failed apply, an empty commit list, or a canceled reword.
+
+   ```bash
+   stash_sha=0123456789abcdef0123456789abcdef01234567 # the SHA from step 1
+   git stash apply --index "$stash_sha"
+   ```
+
+   The `--index` flag also restores which changes were staged.
+   Done when `git status --porcelain` shows the same changes as before the stash.
+   If the apply fails, stop and report its output.
+   The entry stays in the stash list, so the user can run the same command again after fixing the cause.
+
+3. **Drop.** After a successful restore, drop the entry.
+   Git drops an entry only by its `stash@{n}` name, not by its SHA, and an entry that another session adds changes the numbers.
+   Looking up the name in the same command narrows that window but cannot close it, so the command also checks the SHA that git dropped, and puts back an entry that is not this run's:
+
+   ```bash
+   stash_sha=0123456789abcdef0123456789abcdef01234567 # the SHA from step 1
+   ref=$(git stash list --format='%H %gd' | sed -n "s/^$stash_sha //p")
+   : "${ref:?no stash entry has this SHA}"
+   dropped=$(git stash drop "$ref" | sed -n 's/^Dropped .* (\([0-9a-f]*\))$/\1/p')
+   if [ "$dropped" != "$stash_sha" ]; then
+     git stash store -m "$(git log -1 --format=%s "$dropped")" "$dropped"
+     echo "❌ Dropped $dropped instead of $stash_sha, and put it back."
+   fi
+   ```
+
+   Done when the command prints nothing and `git stash list --format='%H'` no longer lists the recorded SHA.
+   If no entry has the SHA, stop and report it.
+   If the command printed ❌, the other session's entry is back in the list, so run the same command again to drop this run's entry.
+
+
+## Branches
+
+
+### Default (no flags)
+
+1. Gather the working tree: `node <skill-dir>/scripts/gather-commit-context.mjs`.
+2. Present changed files and a brief summary. Ask which files are in scope and for optional notes. Wait for the reply before drafting.
+3. If the repository has a lint command (for example, a `lint` script in `package.json`), run it and fix errors before drafting.
+   If lint rewrites a file that you did not gather in step 1, leave it out of the commit and list it in your reply.
+   Done when lint passes, or when the repository has no lint command.
+4. Draft one message file, validate it, then show the message to the user.
+5. After approval, apply: `node <skill-dir>/scripts/apply-commit.mjs --message-file <path> --files <in-scope files>`.
+
+Completion criterion: one commit exists for the approved in-scope files and `git status --porcelain` shows no staged or unstaged changes for those files.
+
+
+### `--head` - reword unpushed commits
+
+Message-only. Never stage files or change tree contents.
+
+1. Stash local changes (see [Stash and restore][stash-and-restore]).
+2. Gather unpushed commits: `node <skill-dir>/scripts/gather-commit-context.mjs --head`.
+   Unpushed means contained in no remote-tracking branch, so the `main` commits that a rebase brought in are not listed.
+3. If the commit list is empty, restore the stash and stop.
+   If any prerequisite check failed in the payload, restore the stash, stop, and report the failed check.
+4. Present each unpushed commit with its current subject and changed files. Ask for optional notes. All unpushed commits are in scope unless the user narrows the list.
+   If you stashed local changes, say so, name the stash SHA, and say that the run restores them at the end.
+5. Skip the lint step.
+6. Draft one message file per in-scope commit. Name reword files `<shortHash>.md` when applying a batch.
+7. Validate each file, show all drafts, then apply after approval:
+   * One commit and it is `HEAD`: `apply-commit.mjs --reword-head --message-file <path>`.
+   * Otherwise: `apply-commit.mjs --reword-unpushed --messages-dir <dir>` with one `<shortHash>.md` per in-scope commit.
+     Commits without a file keep their message, so a narrowed list needs files only for the commits in scope.
+     The script validates every file before the first rebase, and it refuses a `<shortHash>.md` that matches no unpushed commit.
+8. Restore the stash, also when the user cancels the reword.
+
+Completion criterion: every in-scope unpushed commit has the approved message and tree contents are unchanged (`git diff-tree` before and after matches for each hash's tree - the apply script enforces message-only rewrites).
+Any stashed local changes are restored, and their stash entry is dropped.
+
+
+### `--commit <hash>` - reword one commit
+
+Like `--head`, but exactly one target. Warn when the payload reports `likelyPushed`.
+
+1. Gather: `node <skill-dir>/scripts/gather-commit-context.mjs --commit <hash>`.
+2. If checks failed, stop. If the payload notes the target is `HEAD`, use `--reword-head` on apply.
+3. Present the target commit. Ask for optional notes.
+4. Skip the lint step.
+5. Draft, validate, show, then apply:
+   * `HEAD`: `apply-commit.mjs --reword-head --message-file <path>`.
+   * Older commit: `apply-commit.mjs --reword <hash> --message-file <path>`.
+
+Completion criterion: the target commit has the approved message and its tree is unchanged.
+
+
+### `--auto` - no questions
+
+No prompts and no confirmation.
+When the intent of the diff is ambiguous, do not guess: commit nothing, and report what is unclear so the user can rerun with notes or without `--auto`.
+
+1. **Default (`--auto` alone).** Gather, then run the repository's lint command, if it has one.
+   Include the fixes it writes to the gathered files, and stop on unfixable errors.
+   If lint rewrites a file that you did not gather, leave it uncommitted and list it in the report.
+   Group the gathered changes into small atomic commits.
+   * One commit: draft a message file, validate it, then apply with `apply-commit.mjs --message-file <path> --files <files>`.
+   * Several commits: draft one plan JSON (see [message-file-format.md][]), validate with `apply-commit-plan.mjs --dry-run <plan>`, then apply with `apply-commit-plan.mjs <plan>`.
+   * Done when `git status --porcelain` lists no file other than the ones that lint rewrote outside the gathered files.
+2. **`--auto --head`.** Stash local changes (see [Stash and restore][stash-and-restore]), gather with `--head`, draft and validate every unpushed commit, apply with `--reword-unpushed` or `--reword-head`, then restore the stash.
+   Stop on any failed prerequisite check, after you restore the stash.
+3. **`--auto --commit <hash>`.** Stash local changes, gather with `--commit`, draft, validate, apply with `--reword` or `--reword-head`, then restore the stash.
+   Stop on any failed check, after you restore the stash.
+
+
+## Output format
+
+Wrap the entire output in a single fenced code block with the `markdown` language tag.
+Do not include commentary before or after the output.
+
+
+### Single commit
+
+```markdown
+Title: <emoji> <commit title>
+
+Message:
+
+- <main change>
+- <supporting change or rationale, if supported>
+- <testing details, if supported>
+- <risk, migration, or compatibility note, if supported>
+```
+
+
+### Multiple commits
+
+```markdown
+Commit plan:
+
+1. Title: <emoji> <commit title>
+   Message:
+   - <main change>
+   - <supporting change or rationale, if supported>
+
+2. Title: <emoji> <commit title>
+   Message:
+   - <main change>
+   - <supporting change or rationale, if supported>
+```
+
+
+### Clarifying questions
+
+```markdown
+Clarifying questions:
+
+1. <question>
+   - Option A: <answer>
+   - Option B: <answer>
+   - Option C: <answer>
+```
+
+
+## Drafting rules
+
+* Base commit messages only on information from the gathered payload and user-provided notes. Do not invent or speculate about intent, implementation details, side effects, testing, or risk.
+* Plan JSON titles and bodies follow the same style rules as message files.
+* Choose the emoji from the commit type list in the resolved style guide.
+  The validator accepts exactly the emoji that guide lists.
+* Do not copy large chunks of the diff verbatim.
+* Do not mention that you are an AI.
+
+<!-- Links -->
+
+[`apply-commit-plan.mjs`]: scripts/apply-commit-plan.mjs
+[`apply-commit.mjs`]: scripts/apply-commit.mjs
+[default-commit-style-guide.md]: default-commit-style-guide.md
+[`gather-commit-context.mjs`]: scripts/gather-commit-context.mjs
+[message-file-format.md]: message-file-format.md
+[reword-procedure.md]: reword-procedure.md
+[`validate-commit-message.mjs`]: scripts/validate-commit-message.mjs
+
+<!-- Internal links -->
+
+[drafting-rules]: #drafting-rules
+[stash-and-restore]: #stash-and-restore
