@@ -1,0 +1,95 @@
+{
+  "count": 10,
+  "rows": [
+    {
+      "id": "10:1",
+      "name": "id_title",
+      "characters": "Create project",
+      "visible": true,
+      "variableBound": false,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "10:2",
+      "name": "id_body",
+      "characters": "Enter a value, then click \"Save\".",
+      "visible": true,
+      "variableBound": false,
+      "x": 0,
+      "y": 10
+    },
+    {
+      "id": "10:3",
+      "name": "id_multiline",
+      "characters": "Line one\nLine two",
+      "visible": true,
+      "variableBound": false,
+      "x": 0,
+      "y": 20
+    },
+    {
+      "id": "10:4",
+      "name": "{skip}",
+      "characters": "Decorative text",
+      "visible": true,
+      "variableBound": false,
+      "x": 0,
+      "y": 30
+    },
+    {
+      "id": "10:5",
+      "name": "{userInput}",
+      "characters": "user@example.com",
+      "visible": true,
+      "variableBound": false,
+      "x": 0,
+      "y": 40
+    },
+    {
+      "id": "10:6",
+      "name": "id_hidden",
+      "characters": "Hidden text",
+      "visible": false,
+      "variableBound": false,
+      "x": 0,
+      "y": 50
+    },
+    {
+      "id": "10:7",
+      "name": "id_placeholder",
+      "characters": "-",
+      "visible": true,
+      "variableBound": false,
+      "x": 0,
+      "y": 60
+    },
+    {
+      "id": "10:8",
+      "name": "id_lorem",
+      "characters": "Lorem ipsum dolor sit amet",
+      "visible": true,
+      "variableBound": false,
+      "x": 0,
+      "y": 70
+    },
+    {
+      "id": "I10:10;20:30",
+      "name": "id_nested",
+      "characters": "Nested instance",
+      "visible": true,
+      "variableBound": false,
+      "x": 0,
+      "y": 80
+    },
+    {
+      "id": "10:9",
+      "name": "id_var",
+      "characters": "Var-bound text",
+      "visible": true,
+      "variableBound": true,
+      "x": 0,
+      "y": 5
+    }
+  ]
+}
