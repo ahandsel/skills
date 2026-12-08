@@ -505,7 +505,10 @@ test('the SKILL.md drop step drops only this run entry when git prints German me
       ),
   );
   if (!env) {
-    t.skip('the git on PATH prints no translated messages');
+    const reason = 'the git on PATH prints no translated messages';
+    // CI must run this test, so a missing translation fails there instead of skipping.
+    assert.ok(!process.env.CI, `${reason}, and CI must not skip this test.`);
+    t.skip(reason);
     return;
   }
   writeFiles(root, { 'base.md': 'older\n' });
