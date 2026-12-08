@@ -1,0 +1,91 @@
+[
+  {
+    "id": "10:1",
+    "name": "Button label",
+    "characters": "Add item",
+    "fonts": [{ "family": "Inter", "style": "Regular" }],
+    "variableBound": false,
+    "isInstanceChild": false,
+    "visible": true,
+    "pageId": "0:1",
+    "pageName": "Page 1",
+    "status": "ok"
+  },
+  {
+    "id": "10:2",
+    "name": "id_sample_dialog_title",
+    "characters": "Line one\nLine 2",
+    "fonts": [
+      { "family": "Inter", "style": "Regular" },
+      { "family": "Inter", "style": "Bold" }
+    ],
+    "variableBound": false,
+    "isInstanceChild": false,
+    "visible": true,
+    "pageId": "0:1",
+    "pageName": "Page 1",
+    "status": "ok"
+  },
+  {
+    "id": "10:3",
+    "name": "Note",
+    "characters": "Use A | C",
+    "fonts": [{ "family": "Inter", "style": "Regular" }],
+    "variableBound": false,
+    "isInstanceChild": true,
+    "visible": true,
+    "pageId": "0:2",
+    "pageName": "Page 2",
+    "status": "ok"
+  },
+  { "id": "10:4", "status": "missing" },
+  { "id": "10:5", "name": "Rectangle", "status": "not-text" },
+  {
+    "id": "10:6",
+    "name": "Bound label",
+    "characters": "Live variable text",
+    "fonts": [{ "family": "Inter", "style": "Regular" }],
+    "variableBound": true,
+    "isInstanceChild": false,
+    "visible": true,
+    "pageId": "0:1",
+    "pageName": "Page 1",
+    "status": "ok"
+  },
+  {
+    "id": "10:7",
+    "name": "id_sample_same",
+    "characters": "Same text",
+    "fonts": [{ "family": "Inter", "style": "Regular" }],
+    "variableBound": false,
+    "isInstanceChild": false,
+    "visible": true,
+    "pageId": "0:1",
+    "pageName": "Page 1",
+    "status": "ok"
+  },
+  {
+    "id": "10:8",
+    "name": "id_sample_pulled",
+    "characters": "Pulled text",
+    "fonts": [{ "family": "Inter", "style": "Regular" }],
+    "variableBound": false,
+    "isInstanceChild": false,
+    "visible": true,
+    "pageId": "0:1",
+    "pageName": "Page 1",
+    "status": "ok"
+  },
+  {
+    "id": "10:9",
+    "name": "id_sample_drift",
+    "characters": "New drifted text",
+    "fonts": [{ "family": "Inter", "style": "Regular" }],
+    "variableBound": false,
+    "isInstanceChild": false,
+    "visible": true,
+    "pageId": "0:1",
+    "pageName": "Page 1",
+    "status": "ok"
+  }
+]

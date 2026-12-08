@@ -1,0 +1,11 @@
+Key,English,Status,Figma ID,Figma URL
+id_sample_button_add,Add items,TODO:,10:1,https://www.figma.com/design/AbCdEf123/Sample-File?node-id=10-1
+id_sample_dialog_title,"Line one
+Line two",TODO:Push,10:2,https://www.figma.com/design/AbCdEf123/Sample-File?node-id=10-2
+id_sample_note,Use A | B,TODO:,10:3,https://www.figma.com/design/AbCdEf123/Sample-File?node-id=10-3
+id_sample_missing,Gone from Figma,TODO:,10:4,https://www.figma.com/design/AbCdEf123/Sample-File?node-id=10-4
+id_sample_shape,Not a text layer,TODO:,10:5,https://www.figma.com/design/AbCdEf123/Sample-File?node-id=10-5
+id_sample_bound,Variable text,TODO:,10:6,https://www.figma.com/design/AbCdEf123/Sample-File?node-id=10-6
+id_sample_same,Same text,TODO:,10:7,https://www.figma.com/design/AbCdEf123/Sample-File?node-id=10-7
+id_sample_pulled,Pulled text,Pulled,10:8,https://www.figma.com/design/AbCdEf123/Sample-File?node-id=10-8
+id_sample_drift,Old pulled text,Pulled,10:9,https://www.figma.com/design/AbCdEf123/Sample-File?node-id=10-9
