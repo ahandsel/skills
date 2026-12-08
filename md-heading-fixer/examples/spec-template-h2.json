@@ -1,0 +1,14 @@
+{
+  "description": "Example rule store for a design doc template whose top-level sections must always be H2. Pass it with --h2-config, or copy its alwaysH2 entries into h2-headings.json.",
+  "alwaysH2": [
+    "Table of contents",
+    "Summary",
+    "Background",
+    "Goals",
+    "Non-goals",
+    "Proposal",
+    "Alternatives considered",
+    "Open questions",
+    "References"
+  ]
+}

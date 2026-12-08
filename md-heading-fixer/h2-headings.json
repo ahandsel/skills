@@ -1,0 +1,4 @@
+{
+  "description": "Headings that md-heading-fixer pins to H2, wherever they sit in the outline. Matching is case-insensitive and ignores leading/trailing whitespace, a trailing ATX '#' run, a trailing HTML comment, and bold emphasis, so 'Problem statement' also matches '### **Problem Statement**'. Empty by default, so only the generic leveling rule applies. See examples/spec-template-h2.json for a filled-in store.",
+  "alwaysH2": []
+}
