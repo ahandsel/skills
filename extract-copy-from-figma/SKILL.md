@@ -262,7 +262,7 @@ Return results in this order:
 
 ## Why use_figma instead of get_design_context
 
-`get_design_context` is optimized for design-to-code: it returns `componentName`, `source`, a rendered code snippet, and design tokens (see `references/code-connect-setup.md` in the `figma:figma-generate-library` skill).
+`get_design_context` is optimized for design-to-code: it returns `componentName`, `source`, a rendered code snippet, and design tokens.
 Identifiers inside that snippet are transformed for code (camelCased, deduplicated, etc.) and do not match the literal Figma layer names.
 To preserve layer names exactly as authored, this skill reads them via the Plugin API:
 

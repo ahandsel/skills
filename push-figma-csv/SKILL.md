@@ -318,7 +318,7 @@ If the file is not a valid sync CSV, or no Figma file is identified, stop and as
 
 ## Mixed-font and font-loading rules
 
-Every `characters` write must follow the "Canonical text-edit recipe" section of `references/gotchas.md` in the `figma:figma-use` skill:
+Every `characters` write must follow these rules:
 
 * **Load the node's own current fonts**, gathered with `getStyledTextSegments(['fontName'])`, never a hardcoded default.
   Writing to text with an unloaded font throws `Cannot write to node with unloaded font "<family> <style>"`.
