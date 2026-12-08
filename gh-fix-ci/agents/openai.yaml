@@ -1,0 +1,6 @@
+# Adapted from the gh-fix-ci skill in openai/skills (https://github.com/openai/skills), licensed under the Apache License 2.0; see ../LICENSE.txt.
+# Changed from the upstream file: icon_small and icon_large removed, because this skill ships no assets folder, and default_prompt rewritten.
+interface:
+  display_name: 'GitHub Fix CI'
+  short_description: 'Debug failing GitHub Actions CI'
+  default_prompt: 'Use $gh-fix-ci to inspect the failing GitHub Actions checks on my pull request, summarize the root cause, and propose a focused fix plan.'
