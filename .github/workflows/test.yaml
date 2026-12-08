@@ -1,0 +1,59 @@
+# .github/workflows/test.yaml
+# Runs every bundled skill test with `pnpm test` (node --test '*/tests/*.test.mjs').
+#
+# This workflow only checks the code, and it never commits to the branch.
+# The tests create temporary Git repositories, so the job sets a throwaway Git identity.
+
+name: Test
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+permissions: {} # Default permission set as none
+
+# Ensures only one run per workflow+ref at a time
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Run tests
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    permissions:
+      contents: read # Read-only for checkout and tests
+
+    env:
+      GIT_AUTHOR_NAME: ci
+      GIT_AUTHOR_EMAIL: ci@example.com
+      GIT_COMMITTER_NAME: ci
+      GIT_COMMITTER_EMAIL: ci@example.com
+
+    steps:
+      # Step 1: Checkout repository code
+      - name: Checkout repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+
+      # Step 2: Install the pnpm version pinned in package.json
+      - name: Install pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+
+      # Step 3: Install the Node.js version pinned in .node-version
+      - name: Install Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: '.node-version'
+
+      # Step 4: Install the skills-ref runtime dependency from its own lockfile
+      - name: Install skills-ref dependencies
+        run: npm ci --prefix skills-ref
+
+      # Step 5: Run every bundled test
+      - name: Run tests
+        run: pnpm test
