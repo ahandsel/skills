@@ -5,14 +5,20 @@
 //   prerequisite checks.
 // Usage:
 //   import { gitOk, validateMessage } from './lib/commit-utils.mjs';
-//   Library module only: it is not a CLI entry point and has no --help output.
+//   node <skill-dir>/scripts/lib/commit-utils.mjs --help
+//   Library module: it is not a workflow CLI. Run directly, --help prints the import line
+//   and a pointer to the workflow scripts; any other direct run prints only the pointer.
 // Output:
 // * Exported functions return values to the caller; fail() prints a ❌ message
 //   and exits the process.
+// * A direct run prints a ✅ notice that names the workflow scripts, and exits 0.
 // Version history:
+// * v1.9 - 2026-12-08 - Handle --help when the file is run directly, so a direct run explains that it is a library.
+// * v1.8 - 2026-12-08 - Find a tracked repo-commit-style-guide.md from the repository top, with paths relative to it, so a run from a subdirectory no longer falls back to the default guide.
+//   Add optionValue(), which rejects a missing flag value or one that starts with -.
 // * v1.7 - 2026-12-02 - Added to repo.
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -44,6 +50,17 @@ export const DEFAULT_EMOJIS = [
 export function fail(code, message) {
   console.error(message.startsWith('❌') ? message : `❌ ${message}`);
   process.exit(code);
+}
+
+// The value that follows a flag, at argv[index].
+// A missing value, or one that starts with -, is an argument error, so --commit --head cannot read --head as the hash.
+export function optionValue(argv, index, flag, noun = 'a value') {
+  const value = argv[index];
+  if (!value) fail(2, `${flag} requires ${noun}.`);
+  if (value.startsWith('-')) {
+    fail(2, `${flag} requires ${noun}, but got the flag ${value}.`);
+  }
+  return value;
 }
 
 export function git(args) {
@@ -86,11 +103,14 @@ export function ensureGitRepo() {
   return (result.stdout || '').trimEnd();
 }
 
+// The pathspec and the listed paths are relative to the repository top, not to the current folder.
+// Without (top) and --full-name, a run from a subdirectory misses the root guide and falls back to the default one.
 export function resolveStyleGuide(repoRoot) {
   const tracked = gitTry([
     'ls-files',
     '-z',
-    ':(glob)**/repo-commit-style-guide.md',
+    '--full-name',
+    ':(top,glob)**/repo-commit-style-guide.md',
   ]);
   const matches = tracked.ok ? tracked.stdout.split('\0').filter(Boolean) : [];
 
@@ -441,4 +461,28 @@ export function stageCommitFiles(
   if (toStage.length > 0) {
     runGit(['--literal-pathspecs', 'add', '-A', '--', ...toStage]);
   }
+}
+
+function runningAsMain() {
+  try {
+    return (
+      Boolean(process.argv[1]) &&
+      fileURLToPath(import.meta.url) === realpathSync(process.argv[1])
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (runningAsMain()) {
+  // A library, not a workflow CLI: --help adds the import line, and every direct run prints the notice.
+  const wantsHelp = process.argv
+    .slice(2)
+    .some((arg) => arg === '--help' || arg === '-h');
+  if (wantsHelp) {
+    console.log("Usage: import { ... } from './lib/commit-utils.mjs';\n");
+  }
+  console.log(
+    '✅ commit-utils.mjs is the shared library for the ai-commit scripts. Run gather-commit-context.mjs, validate-commit-message.mjs, apply-commit.mjs, or apply-commit-plan.mjs with --help for the workflow CLIs.',
+  );
 }

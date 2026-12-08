@@ -6,11 +6,15 @@
 //   or reword one or more existing commits without changing tree contents.
 // * Runs prerequisite checks before any reword, including a --reword hash that names HEAD.
 //   Uses git commit --amend --only for HEAD and git rebase -i for older commits.
+//   The rebase names the temp message file in a shell-quoted editor command, so a quote in the temp directory path cannot break it.
 //   The rebase forces full pick commands so an abbreviated todo cannot skip the reword, and passes --no-autosquash so rebase.autoSquash cannot fold commits together.
 //   It also passes --no-rebase-merges, so rebase.rebaseMerges cannot start the todo with a label line instead of the target's pick.
 //   A failed rebase is aborted.
 //   Afterwards the tree and commit count must be unchanged, and the target subject must match the message file.
 //   A failed post-check resets the branch with git reset --keep to where that rebase started.
+// * Refuses, with exit 2, to reword a commit that a remote-tracking branch already holds, because that rewrites published history.
+//   --allow-pushed lifts that refusal for --reword-head and --reword; pass it only after the user confirms rewriting published history.
+//   --reword-unpushed rewords only commits that no remote-tracking branch holds, so it needs no such flag.
 // * --reword-unpushed rewords each unpushed commit that has a <shortHash>.md file and keeps the others unchanged.
 //   It reads and validates every file before the first rebase, so a bad file rewrites nothing.
 //   A hash-named file that matches no unpushed commit is refused as a typo or a stale draft.
@@ -20,6 +24,7 @@
 //   node <skill-dir>/scripts/apply-commit.mjs --message-file msg.md --files a.md b.md
 //   node <skill-dir>/scripts/apply-commit.mjs --reword-head --message-file msg.md
 //   node <skill-dir>/scripts/apply-commit.mjs --reword <hash> --message-file msg.md
+//   node <skill-dir>/scripts/apply-commit.mjs --reword <hash> --message-file msg.md --allow-pushed
 //   node <skill-dir>/scripts/apply-commit.mjs --reword-unpushed --messages-dir ./msgs/
 // Options:
 //   --message-file <path>   Message file for a single commit or reword.
@@ -29,12 +34,18 @@
 //   --reword <hash>         Reword one older commit.
 //   --reword-unpushed       Reword the unpushed commits that have a message file, oldest-first.
 //   --messages-dir <dir>    Directory of <shortHash>.md files for --reword-unpushed; commits without one keep their message.
+//   --allow-pushed          Let --reword-head or --reword rewrite a commit that a remote-tracking branch holds.
 //   --skip-validate         Skip validate-commit-message checks.
 //   --help, -h              Show this message.
 // Output:
 // * Prints planned git actions, then a final status line.
-// * Exit codes: 0 success, 1 refusal or git failure, 2 invalid arguments.
+// * Exit codes: 0 success, 1 refusal or git failure, 2 invalid arguments,
+//   including a flag value that is missing or starts with -, or a reword
+//   target that a remote-tracking branch holds, without --allow-pushed.
 // Version history:
+// * v1.10 - 2026-12-08 - Refuse, with exit 2, to reword a commit that a remote-tracking branch holds unless --allow-pushed is passed.
+//   Shell-quote the temp message file path in the rebase editor command, so a single quote in the temp directory path no longer breaks every older-commit reword.
+// * v1.9 - 2026-12-08 - Reject a value that starts with - for --message-file, --reword, and --messages-dir, so a following flag is never read as the value.
 // * v1.8 - 2026-12-02 - Added to repo.
 
 import {
@@ -51,9 +62,11 @@ import {
   ensureGitRepo,
   fail,
   formatGitMessage,
+  getRemoteBranchesContaining,
   getUnpushedCommits,
   gitOk,
   gitTry,
+  optionValue,
   readMessageFile,
   resolveAllowedEmojis,
   runPrerequisiteChecks,
@@ -78,13 +91,19 @@ Options:
                           the first rebase.
   --messages-dir <dir>    <shortHash>.md files for --reword-unpushed. Commits
                           without a file keep their message.
+  --allow-pushed          Let --reword-head or --reword rewrite a commit that
+                          a remote-tracking branch already holds. Without it,
+                          such a reword is refused. Pass it only after the
+                          user confirms rewriting published history.
   --skip-validate         Skip message validation.
   --help, -h              Show this message.
 
 Exit codes:
   0  Success.
   1  Refusal, prerequisite failure, or git error.
-  2  Invalid arguments.
+  2  Invalid arguments, including a flag value that is missing or starts
+     with -, or a --reword-head or --reword target that a remote-tracking
+     branch holds, without --allow-pushed.
 `);
 }
 
@@ -97,6 +116,7 @@ function parseArgs(argv) {
     rewordHash: null,
     rewordUnpushed: false,
     messagesDir: null,
+    allowPushed: false,
     skipValidate: false,
   };
 
@@ -109,8 +129,7 @@ function parseArgs(argv) {
         process.exit(0);
         break;
       case '--message-file':
-        options.messageFile = argv[++i];
-        if (!options.messageFile) fail(2, '--message-file requires a path.');
+        options.messageFile = optionValue(argv, ++i, arg, 'a path');
         break;
       case '--files':
         while (argv[i + 1] && !argv[i + 1].startsWith('--')) {
@@ -127,15 +146,16 @@ function parseArgs(argv) {
         options.rewordHead = true;
         break;
       case '--reword':
-        options.rewordHash = argv[++i];
-        if (!options.rewordHash) fail(2, '--reword requires a hash.');
+        options.rewordHash = optionValue(argv, ++i, arg, 'a hash');
         break;
       case '--reword-unpushed':
         options.rewordUnpushed = true;
         break;
       case '--messages-dir':
-        options.messagesDir = argv[++i];
-        if (!options.messagesDir) fail(2, '--messages-dir requires a path.');
+        options.messagesDir = optionValue(argv, ++i, arg, 'a path');
+        break;
+      case '--allow-pushed':
+        options.allowPushed = true;
         break;
       case '--skip-validate':
         options.skipValidate = true;
@@ -169,6 +189,10 @@ function parseArgs(argv) {
     fail(2, '--reword-unpushed requires --messages-dir.');
   }
 
+  if (options.allowPushed && !options.rewordHead && !options.rewordHash) {
+    fail(2, '--allow-pushed applies only to --reword-head and --reword.');
+  }
+
   if (!options.rewordUnpushed && !options.messageFile) {
     fail(2, '--message-file is required for this mode.');
   }
@@ -194,6 +218,26 @@ function assertChecksPass(checks) {
     }
     fail(1, 'Prerequisite checks failed.');
   }
+}
+
+// A commit that a remote-tracking branch holds is published.
+// Rewording it rewrites published history, and the branch then needs a force push, so it takes an explicit --allow-pushed.
+function assertNotPushed(hash, allowPushed) {
+  const remoteBranches = getRemoteBranchesContaining(hash);
+  if (remoteBranches.length === 0) {
+    return;
+  }
+  const shortHash = gitOk(['rev-parse', '--short', hash]);
+  const where = remoteBranches.join(', ');
+  if (!allowPushed) {
+    fail(
+      2,
+      `${shortHash} is already on the remote-tracking branch(es) ${where}, so rewording it rewrites published history; nothing was reworded. Pass --allow-pushed only after the user confirms rewriting published history.`,
+    );
+  }
+  console.log(
+    `⚠️ ${shortHash} is on ${where}; --allow-pushed lets this reword rewrite published history, and publishing the result needs a force push.`,
+  );
 }
 
 function validateMessageFile(path, skipValidate) {
@@ -307,6 +351,14 @@ function rewordAtPosition(positionFromHead, messageFile, batchNote = '') {
   }
 }
 
+// Quote a value for a POSIX shell, leaving a plain word unquoted.
+// Copied from gh-sync-with-main's update-branch-from-main.mjs, so this skill stays standalone.
+function shellArg(value) {
+  return /^[A-Za-z0-9_./:=@+-]+$/.test(value)
+    ? value
+    : `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 // Reword an older commit with a non-interactive rebase -i; the caller runs the post-checks.
 function rebaseReword(positionFromHead, messageFile, failReword) {
   const target = gitOk(['rev-parse', `HEAD~${positionFromHead}`]);
@@ -315,7 +367,8 @@ function rebaseReword(positionFromHead, messageFile, failReword) {
   const upstream = isRoot ? '--root' : parentTry.stdout;
 
   const sequenceEditor = `sed -i.bak '1s/^pick/reword/'`;
-  const messageEditor = `cp '${messageFile}'`;
+  // Git runs the editor command through a shell, so quote the path, which can hold a single quote from TMPDIR.
+  const messageEditor = `cp ${shellArg(messageFile)}`;
 
   // --no-autosquash keeps rebase.autoSquash from folding a fixup! or squash! commit into its target.
   // --no-rebase-merges keeps rebase.rebaseMerges from opening the todo with "label onto", which the sequence editor would rewrite instead of the target's pick.
@@ -357,10 +410,11 @@ function rebaseReword(positionFromHead, messageFile, failReword) {
   }
 }
 
-function rewordHash(hash, messageFile) {
+function rewordHash(hash, messageFile, allowPushed) {
   const resolved = gitOk(['rev-parse', '--verify', `${hash}^{commit}`]);
   // Check before the HEAD shortcut, so a hash that names HEAD gets the same refusals as --reword-head.
   assertChecksPass(runPrerequisiteChecks(resolved));
+  assertNotPushed(resolved, allowPushed);
 
   const head = gitOk(['rev-parse', 'HEAD']);
   if (resolved === head) {
@@ -467,13 +521,14 @@ function main() {
 
   if (options.rewordHead) {
     assertChecksPass(runPrerequisiteChecks('HEAD'));
+    assertNotPushed(gitOk(['rev-parse', 'HEAD']), options.allowPushed);
     rewordAtPosition(0, tempMessage);
     console.error('✅ Reworded HEAD.');
     return;
   }
 
   if (options.rewordHash) {
-    rewordHash(options.rewordHash, tempMessage);
+    rewordHash(options.rewordHash, tempMessage, options.allowPushed);
     console.error(`✅ Reworded ${options.rewordHash}.`);
     return;
   }

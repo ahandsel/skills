@@ -4,7 +4,7 @@
 //   Tests create disposable git repositories and remotes, then spawn the real scripts
 //   inside them, so the scripts under test stay in place.
 // * The sibling test file resolves each script path from its own location, so run
-//   it from any directory with `node --test <skill-dir>/tests/`.
+//   it from any directory with `node --test '<skill-dir>/tests/*.test.mjs'`.
 // * Fixture directories are created with mkdtemp and tracked; call cleanupFixtures()
 //   from an after() hook to remove them.
 // Usage:
@@ -12,6 +12,7 @@
 // Output:
 // * No standalone output; this module is imported by the sibling test file.
 // Version history:
+// * v1.2 - 2026-12-08 - Fix the documented run command: node --test needs a file glob, not a folder.
 // * v1.1 - 2026-12-02 - Added to repo.
 
 import { spawnSync } from 'node:child_process';

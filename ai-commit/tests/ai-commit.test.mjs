@@ -2,7 +2,7 @@
 // Real git fixtures verify commit scope, including staged removals and unrelated staged work.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, unlinkSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { after, test } from 'node:test';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -390,6 +390,140 @@ test('gather --head leaves out the main commits a rebase brought in, and reword 
   assert.equal(git(root, 'rev-parse', 'HEAD'), before);
 });
 
+// A commit that a remote-tracking branch holds is published, so rewording it rewrites published history.
+// Each case pushes the target, then the --reword case adds a local commit above it, so the target is older than HEAD.
+for (const [label, args] of [
+  ['--reword of a pushed older commit', ['--reword', 'HEAD~1']],
+  ['--reword-head of a pushed HEAD', ['--reword-head']],
+]) {
+  const setup = () => {
+    const root = pushedBranchRepo();
+    if (args[0] === '--reword') {
+      writeFiles(root, { 'local.md': 'local\n' });
+      commit(root, 'local work');
+    }
+    return root;
+  };
+  const apply = (root, extra) => {
+    const drafts = makeFixtureDir({
+      'message.md': message('📝 Reword the feature work'),
+    });
+    return spawnSync(
+      process.execPath,
+      [
+        join(SCRIPTS_DIR, 'apply-commit.mjs'),
+        ...args,
+        '--message-file',
+        join(drafts, 'message.md'),
+        ...extra,
+      ],
+      { cwd: root, encoding: 'utf8' },
+    );
+  };
+  const target = args[0] === '--reword' ? 'HEAD~1' : 'HEAD';
+
+  test(`${label} is refused without --allow-pushed`, () => {
+    const root = setup();
+    const before = git(root, 'rev-parse', 'HEAD');
+    const result = apply(root, []);
+    assert.equal(result.status, 2, result.stderr + result.stdout);
+    assert.match(result.stderr, /❌ .*origin\/feature/);
+    assert.match(result.stderr, /--allow-pushed/);
+    assert.equal(git(root, 'rev-parse', 'HEAD'), before);
+    assert.equal(
+      git(root, 'log', '-1', '--format=%s', target).trim(),
+      'feature work',
+    );
+  });
+
+  test(`${label} rewords it with --allow-pushed`, () => {
+    const root = setup();
+    const treeBefore = git(root, 'rev-parse', 'HEAD^{tree}');
+    const result = apply(root, ['--allow-pushed']);
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.equal(
+      git(root, 'log', '-1', '--format=%s', target).trim(),
+      '📝 Reword the feature work',
+    );
+    assert.equal(git(root, 'rev-parse', 'HEAD^{tree}'), treeBefore);
+  });
+}
+
+test('--allow-pushed with --reword-unpushed is an argument error', () => {
+  const root = pushedBranchRepo();
+  writeFiles(root, { 'one.md': 'one\n' });
+  commit(root, 'one');
+  const before = git(root, 'rev-parse', 'HEAD');
+  const drafts = makeFixtureDir({
+    [`${shortHash(root, 'HEAD')}.md`]: message('📝 Reword one'),
+  });
+  const result = spawnSync(
+    process.execPath,
+    [
+      join(SCRIPTS_DIR, 'apply-commit.mjs'),
+      '--reword-unpushed',
+      '--messages-dir',
+      drafts,
+      '--allow-pushed',
+    ],
+    { cwd: root, encoding: 'utf8' },
+  );
+  assert.equal(result.status, 2, result.stderr + result.stdout);
+  assert.match(result.stderr, /--allow-pushed applies only to/);
+  assert.equal(git(root, 'rev-parse', 'HEAD'), before);
+});
+
+// The bash block of the "Drop" step in SKILL.md, with the recorded SHA filled in.
+function dropStepScript(stashSha) {
+  const skill = readFileSync(new URL('../SKILL.md', import.meta.url), 'utf8');
+  const step = skill.slice(skill.indexOf('3. **Drop.**'));
+  const block = step.match(/```bash\n([\s\S]*?)\n\s*```/);
+  assert.ok(block, 'The Drop step in SKILL.md has no bash block.');
+  return block[1]
+    .replace(/^\s+/gm, '')
+    .replace(/^stash_sha=[0-9a-f]{40}/m, `stash_sha=${stashSha}`);
+}
+
+// Locale settings under which a git with translations prints German messages.
+// LANGUAGE alone is ignored in the C locale, so each candidate also names a locale.
+const GERMAN_ENVS = [
+  { LANG: 'de_DE.UTF-8', LC_ALL: 'de_DE.UTF-8', LANGUAGE: 'de' },
+  { LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', LANGUAGE: 'de' },
+];
+
+test('the SKILL.md drop step drops only this run entry when git prints German messages', (t) => {
+  const root = makeFixtureRepo({ 'base.md': 'base\n' });
+  git(root, 'config', 'core.hooksPath', '/dev/null');
+  const env = GERMAN_ENVS.map((locale) => ({ ...process.env, ...locale })).find(
+    (candidate) =>
+      !/^On branch /m.test(
+        spawnSync('git', ['status'], {
+          cwd: root,
+          encoding: 'utf8',
+          env: candidate,
+        }).stdout,
+      ),
+  );
+  if (!env) {
+    t.skip('the git on PATH prints no translated messages');
+    return;
+  }
+  writeFiles(root, { 'base.md': 'older\n' });
+  git(root, 'stash', 'push', '-q', '-m', 'older entry');
+  writeFiles(root, { 'base.md': 'this run\n' });
+  git(root, 'stash', 'push', '-q', '-m', 'ai-commit-main-tag');
+  const runEntry = git(root, 'rev-parse', 'stash@{0}').trim();
+  const olderEntry = git(root, 'rev-parse', 'stash@{1}').trim();
+  const result = spawnSync('bash', ['-c', dropStepScript(runEntry)], {
+    cwd: root,
+    encoding: 'utf8',
+    env,
+  });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(result.stdout, '', result.stderr);
+  assert.equal(git(root, 'stash', 'list', '--format=%H'), `${olderEntry}\n`);
+});
+
 test('reword-unpushed rewords only the commits that have a message file', () => {
   const root = pushedBranchRepo();
   for (const name of ['one', 'two', 'three']) {
@@ -556,6 +690,38 @@ test('reword leaves other branches alone when rebase.updateRefs is true', () => 
   assert.equal(git(root, 'rev-parse', 'other'), other);
 });
 
+test('reword of an older commit works when the temp directory path holds a single quote', () => {
+  const root = makeFixtureRepo({ 'base.md': 'base\n' });
+  git(root, 'config', 'core.hooksPath', '/dev/null');
+  writeFiles(root, { 'one.md': 'one\n' });
+  commit(root, 'second');
+  writeFiles(root, { 'two.md': 'two\n' });
+  commit(root, 'third');
+  // The script writes its temp message file under TMPDIR, and git runs the editor command that names it through a shell.
+  const quoted = join(makeFixtureDir(), "tmp o'brien");
+  mkdirSync(quoted);
+  const drafts = makeFixtureDir({
+    'message.md': message('📝 Reword the second'),
+  });
+  const result = spawnSync(
+    process.execPath,
+    [
+      join(SCRIPTS_DIR, 'apply-commit.mjs'),
+      '--reword',
+      'HEAD~1',
+      '--message-file',
+      join(drafts, 'message.md'),
+    ],
+    { cwd: root, encoding: 'utf8', env: { ...process.env, TMPDIR: quoted } },
+  );
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(
+    git(root, 'log', '-1', '--format=%s', 'HEAD~1').trim(),
+    '📝 Reword the second',
+  );
+  assert.equal(git(root, 'log', '-1', '--format=%s').trim(), 'third');
+});
+
 for (const mode of ['single', 'plan']) {
   test(`${mode} commits a bracketed file name as a literal path, not a pattern`, () => {
     const root = makeFixtureRepo({
@@ -648,4 +814,106 @@ test('gather reads a staged diff larger than the default 1 MB spawn buffer', () 
     payload.worktree.files.map((file) => file.path),
     ['large.md'],
   );
+});
+
+test('a run from a subdirectory uses the tracked root repo-commit-style-guide.md', () => {
+  const root = makeFixtureRepo({
+    'repo-commit-style-guide.md':
+      '# Commit style\n\n## Commit type emoji guide\n\n* `📚` internal docs\n',
+    'sub/page.md': 'page\n',
+  });
+  const cwd = join(root, 'sub');
+  const drafts = makeFixtureDir({
+    'listed.md': 'Title: 📚 Update the page\n\nMessage:\n- Change the page\n',
+    'default.md': 'Title: 🐛 Fix the page\n\nMessage:\n- Change the page\n',
+  });
+  const validate = (file) =>
+    spawnSync(
+      process.execPath,
+      [
+        join(SCRIPTS_DIR, 'validate-commit-message.mjs'),
+        '--file',
+        join(drafts, file),
+      ],
+      { cwd, encoding: 'utf8' },
+    );
+  const listed = validate('listed.md');
+  assert.equal(listed.status, 0, listed.stderr);
+  const left = validate('default.md');
+  assert.equal(left.status, 1, left.stderr);
+  const gathered = spawnSync(
+    process.execPath,
+    [join(SCRIPTS_DIR, 'gather-commit-context.mjs')],
+    { cwd, encoding: 'utf8' },
+  );
+  assert.equal(gathered.status, 0, gathered.stderr);
+  const { styleGuide } = JSON.parse(gathered.stdout);
+  assert.deepEqual(styleGuide.matches, ['repo-commit-style-guide.md']);
+  assert.match(styleGuide.content, /internal docs/);
+});
+
+for (const [script, args, flag, noun] of [
+  ['gather-commit-context.mjs', ['--commit', '--head'], '--commit', 'a hash'],
+  ['gather-commit-context.mjs', ['--commit', '-h'], '--commit', 'a hash'],
+  [
+    'apply-commit.mjs',
+    ['--reword', '--skip-validate', '--message-file', 'MESSAGE'],
+    '--reword',
+    'a hash',
+  ],
+  [
+    'apply-commit.mjs',
+    ['--message-file', '--all', '--files', 'page.md'],
+    '--message-file',
+    'a path',
+  ],
+  [
+    'apply-commit.mjs',
+    ['--reword-unpushed', '--messages-dir', '--skip-validate'],
+    '--messages-dir',
+    'a path',
+  ],
+]) {
+  test(`${script} ${args.join(' ')} is an argument error, not a value`, () => {
+    const root = makeFixtureRepo({ 'page.md': 'old\n' });
+    git(root, 'config', 'core.hooksPath', '/dev/null');
+    writeFiles(root, { 'page.md': 'new\n' });
+    const drafts = makeFixtureDir({
+      'message.md': 'Title: 🐛 Fix the page\n\nMessage:\n- Change the page\n',
+    });
+    const head = git(root, 'rev-parse', 'HEAD');
+    const result = spawnSync(
+      process.execPath,
+      [
+        join(SCRIPTS_DIR, script),
+        ...args.map((arg) =>
+          arg === 'MESSAGE' ? join(drafts, 'message.md') : arg,
+        ),
+      ],
+      { cwd: root, encoding: 'utf8' },
+    );
+    assert.equal(result.status, 2, result.stderr + result.stdout);
+    assert.match(
+      result.stderr,
+      new RegExp(
+        `${flag} requires ${noun}, but got the flag ${args[args.indexOf(flag) + 1]}`,
+      ),
+    );
+    assert.equal(git(root, 'rev-parse', 'HEAD'), head);
+    assert.equal(git(root, 'status', '--porcelain'), ' M page.md\n');
+  });
+}
+
+test('commit-utils.mjs run directly with --help prints its usage and imports nothing else', () => {
+  const result = spawnSync(
+    process.execPath,
+    [join(SCRIPTS_DIR, 'lib', 'commit-utils.mjs'), '--help'],
+    { encoding: 'utf8' },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(
+    result.stdout,
+    /^Usage: import \{ \.\.\. \} from '\.\/lib\/commit-utils\.mjs';/m,
+  );
+  assert.match(result.stdout, /apply-commit\.mjs/);
 });

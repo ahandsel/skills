@@ -18,8 +18,10 @@
 // Output:
 // * JSON object on stdout (default) or a Markdown summary with --format markdown.
 // * Status line on stderr.
-// * Exit codes: 0 success, 1 git failure, 2 invalid arguments.
+// * Exit codes: 0 success, 1 git failure, 2 invalid arguments, including a
+//   flag value that is missing or starts with -.
 // Version history:
+// * v1.4 - 2026-12-08 - Reject a value that starts with - for --commit, so --commit --head is an argument error instead of a lookup of --head.
 // * v1.3 - 2026-10-29 - Added to repo.
 
 import {
@@ -29,6 +31,7 @@ import {
   getUnpushedCommits,
   gitOk,
   gitTry,
+  optionValue,
   resolveStyleGuide,
 } from './lib/commit-utils.mjs';
 
@@ -49,7 +52,8 @@ Default mode (no flags) gathers the working tree: status, file lists, and diffs.
 Exit codes:
   0  Success.
   1  Git failure.
-  2  Invalid arguments.
+  2  Invalid arguments, including a flag value that is missing or starts
+     with -.
 `);
 }
 
@@ -73,10 +77,7 @@ function parseArgs(argv) {
         options.mode = 'unpushed';
         break;
       case '--commit':
-        options.commitHash = argv[++i];
-        if (!options.commitHash) {
-          fail(2, '--commit requires a hash.');
-        }
+        options.commitHash = optionValue(argv, ++i, arg, 'a hash');
         options.mode = 'commit';
         break;
       case '--format':

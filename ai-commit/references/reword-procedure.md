@@ -17,6 +17,10 @@ The gather payload and the apply script run the same checks before any reword:
 
 If any check fails, stop and report it.
 
+`apply-commit.mjs` also refuses, with exit 2, a `--reword-head` or `--reword` target that a remote-tracking branch already holds, because rewording it rewrites published history.
+Pass `--allow-pushed` only in the default `--commit <hash>` flow, after the user explicitly confirms rewriting published history, and never under `--auto`.
+`--reword-unpushed` rewords only commits that no remote-tracking branch holds, so it never needs that flag.
+
 
 ## Failure handling
 
@@ -32,8 +36,9 @@ Each commit is reworded by its own rebase, so a failure on a later commit leaves
 The error then names how many commits were already reworded and the branch tip before the batch.
 If the branch still looks wrong after a reported failure, inspect `git reflog` to recover.
 If the run stashed local changes, restore them after a failure too, by applying the entry by its SHA and then dropping it.
+If that apply fails, keep the entry and leave the recovery to the user, as the restore step in [Stash and restore][stash-and-restore] says.
 
 <!-- Links -->
 
-[`apply-commit.mjs`]: scripts/apply-commit.mjs
-[stash-and-restore]: SKILL.md#stash-and-restore
+[`apply-commit.mjs`]: ../scripts/apply-commit.mjs
+[stash-and-restore]: ../SKILL.md#stash-and-restore
