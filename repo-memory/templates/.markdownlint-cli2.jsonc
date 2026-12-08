@@ -1,0 +1,12 @@
+// https://github.com/DavidAnson/markdownlint-cli2
+{
+  "$schema": "https://raw.githubusercontent.com/DavidAnson/markdownlint-cli2/main/schema/markdownlint-cli2-config-schema.json",
+
+  // These templates are copied into another repository before use.
+  // Their relative links resolve only from the copy's location, and agents-md-section.md is a section to paste into AGENTS.md, not a whole file.
+  "config": {
+    "extends": "../../.markdownlint-cli2.jsonc",
+    "relative-links": false,
+    "MD041": false,
+  },
+}
