@@ -1,0 +1,29 @@
+From: Example Hall Box Office <tickets@example-hall.co.uk>
+To: Sam Example
+Subject: Your tickets: Example Orchestra - Winter Gala
+
+Hi Sam,
+
+Thank you for your order! Here are your booking details.
+
+Event: Example Orchestra - Winter Gala
+Date: Saturday 13 February 2027
+Doors open: 18:30
+Performance starts: 19:30
+Running time: approx. 2 hours 15 minutes, including a 20-minute interval
+
+Venue: Example Hall, 12 Example Gore, London SW7 2AP
+Nearest Underground station: South Kensington (about 15 minutes on foot)
+
+Order number: EH-4471209
+Seats: Stalls, Row K, Seats 14 and 15
+Tickets: 2 x Adult (GBP 68.00 each), total GBP 136.00
+
+Your e-tickets are in the Example Hall app. Please have them ready to scan at the door.
+Bags larger than A4 size are not allowed in the auditorium. A cloakroom is available for GBP 2 per item.
+Latecomers will be admitted at a suitable break in the performance.
+
+Questions? Call the Box Office on +44 20 7946 0123.
+
+Enjoy the show!
+The Example Hall team

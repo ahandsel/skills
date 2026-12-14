@@ -1,0 +1,7 @@
+schema_version: '1.1'
+name: london-concert-email
+expected_outcome: |
+  A valid .ics file with one concert event in London time (not Tokyo time), with the booking details and venue rules from the email, the venue address, and a Google Maps link.
+  The final message explains how the time looks on a device that is still on Tokyo time.
+context:
+  scaffold_script: place-files.sh

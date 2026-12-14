@@ -1,0 +1,9 @@
+date,start,end,session,room,speaker,my_note
+2027-03-26,09:00,10:00,Opening keynote,Auditorium 1,Dr. Example One,
+2027-03-26,10:30,,Hands-on workshop: Building with maps,Room 2.1,Example Two,bring laptop
+2027-03-26,12:30,13:30,Lunch,Foyer,,
+2027-03-26,14:00,15:00,Panel: Open data,Auditorium 2,Various,skip
+2027-03-27,09:30,10:30,Talk: Time zones are hard,Auditorium 1,Example Three,
+2027-03-27,TBD,,Office hours with speakers,Room 1.4,,
+2027-03-27,19:00,22:00,Speakers' reception,"Example Rooftop, Rua Exemplo 99, 1200-000 Lisboa",,
+2027-03-28,10:00,11:30,Closing session,Auditorium 1,Example Four,

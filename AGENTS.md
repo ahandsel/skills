@@ -23,6 +23,7 @@ Each top-level folder that holds a `SKILL.md` file is one skill.
   fixtures/             Optional test fixtures
   templates/            Optional files that the skill copies into another repository
   examples/             Optional example inputs, such as a filled-in config file
+  evals/                Optional eval cases in the claude plugin eval format
   agents/               Optional Codex metadata (openai.yaml)
 .claude/                Claude Code setup (see "Claude Code setup")
 .github/workflows/      CI workflows (lint and test)
@@ -107,6 +108,8 @@ Run `pnpm lint` and `pnpm test` before every commit, and review the diff that th
 * `.claude/.markdownlint-cli2.jsonc` extends the root config and turns off the relative-link check inside `.claude/`.
 * `repo-memory/templates/.markdownlint-cli2.jsonc` extends the root config and turns off the relative-link check and `MD041` for the memory templates.
   Their links resolve only after they are copied into another repository, and one template is a section to paste into `AGENTS.md` rather than a whole file.
+* `calendar-event-generator/evals/.markdownlint-cli2.jsonc` extends the root config and turns off `MD041` for the eval cases.
+  Their `prompt.md` and grader files follow the claude plugin eval format, which is a settings block followed by plain text with no heading.
 * `.github/workflows/lint.yaml` runs `pnpm lint` on pull requests and on pushes to `main`, and fails when the lint step changes a tracked file.
 * `.github/workflows/test.yaml` runs `pnpm test` on pull requests and on pushes to `main`.
 

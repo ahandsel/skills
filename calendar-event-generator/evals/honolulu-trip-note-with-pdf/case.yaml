@@ -1,0 +1,9 @@
+schema_version: '1.1'
+name: honolulu-trip-note-with-pdf
+expected_outcome: |
+  A valid .ics file for Apple Calendar.
+  Each flight starts in its departure time zone and ends in its arrival time zone.
+  The hotel has an all-day stay event that does not block time, plus check-in and check-out events, with the hotel PDF embedded and its details in the description.
+  Every booking number is in its own event, the free-cancellation deadlines have reminders, and the events JSON is kept so the calendar can be rebuilt.
+context:
+  scaffold_script: place-files.sh

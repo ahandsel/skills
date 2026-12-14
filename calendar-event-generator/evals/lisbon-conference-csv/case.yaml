@@ -1,0 +1,8 @@
+schema_version: '1.1'
+name: lisbon-conference-csv
+expected_outcome: |
+  A valid .ics file with the conference sessions in Lisbon time, including the Sunday session after the change to summer time.
+  The session marked skip is left out, the TBD session is not a timed event, and the final message says what happened to both.
+  The workshop without an end time gets a stated estimate, each event has the right address, and reminders are only where they help.
+context:
+  scaffold_script: place-files.sh
