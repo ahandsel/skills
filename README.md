@@ -80,6 +80,13 @@ The Figma skills need the Figma MCP server from the official Figma plugin, and t
 | [push-figma-csv](push-figma-csv/)                   | Push edited copy from a `pull-figma-csv` CSV file back into Figma.                                         |
 
 
+### Planning
+
+| Skill                                                 | Description                                                                                                                        |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| [calendar-event-generator](calendar-event-generator/) | Turn an itinerary, booking, or schedule into `.ics` files for Apple Calendar, with time zones, maps, reminders, and attached PDFs. |
+
+
 ## Use a skill
 
 
