@@ -48,9 +48,9 @@ scripts/                Repository tooling, not a skill
 Permission tiers in `.claude/settings.json`:
 
 * `allow` for read-only commands, the tests, and the lint commands, which only reformat files in place.
-* `ask` for commands that install software, change git hooks, or change remote state, such as `git push` and `gh pr create`.
+* `ask` for commands that install software, change git hooks, or change remote state, such as `git push`, `gh pr create`, and `gh pr merge`.
   Skill scripts that rewrite files, create commits, or rewrite history, such as `ai-commit/scripts/apply-commit.mjs`, also belong in `ask`.
-* `deny` for `gh pr merge`, destructive `rm -rf` patterns, and reads of local secret files such as `.env`.
+* `deny` for destructive `rm -rf` patterns and reads of local secret files such as `.env`.
 
 When you add a `package.json` script or a helper script, classify it into one of those tiers and add the matching entries.
 The `skill-allowlist-syncer` skill adds a `Skill(<name>)` entry for each skill and two `ask` entries for each new skill script, and it keeps an entry that someone moved to `allow`.
