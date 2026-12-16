@@ -8,7 +8,8 @@
     "index": "zsh scripts/index.sh",
     "lint": "pnpm run lint-code; prettier=$?; pnpm run lint-md && exit $prettier",
     "lint-code": "prettier --write .",
-    "lint-md": "markdownlint-cli2 --fix \"**/*.md\""
+    "lint-md": "markdownlint-cli2 --fix \"**/*.md\"",
+    "test": "node --test '*/tests/*.test.mjs'"
   },
   "devDependencies": {
     "@prettier/plugin-xml": "^3.4.2",

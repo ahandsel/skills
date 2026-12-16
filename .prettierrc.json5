@@ -15,5 +15,7 @@
     { files: '**/*.sh', options: { parser: 'sh' } },
     { files: '**/*.sql', options: { parser: 'sql' } },
     { files: '**/*.toml', options: { parser: 'toml' } },
+    // Leave code blocks in Markdown alone: prettier-plugin-sh reads placeholders such as <skill-dir> in bash blocks as redirects and rewrites them.
+    { files: '**/*.md', options: { embeddedLanguageFormatting: 'off' } },
   ],
 }

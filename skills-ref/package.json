@@ -1,0 +1,9 @@
+{
+  "name": "skills-ref",
+  "private": true,
+  "description": "Runtime dependency for scripts/skills-ref.mjs. Install with npm install --prefix <skill-dir>.",
+  "type": "module",
+  "dependencies": {
+    "js-yaml": "5.5.0"
+  }
+}

@@ -1,0 +1,72 @@
+{
+  "n": 8,
+  "rows": [
+    {
+      "id": "10:1",
+      "name": "id_title",
+      "ch": "Create projects",
+      "v": true,
+      "vb": false,
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "10:9",
+      "name": "id_var",
+      "ch": "Var-bound text",
+      "v": true,
+      "vb": true,
+      "x": 0,
+      "y": 5
+    },
+    {
+      "id": "10:2",
+      "name": "id_body",
+      "ch": "Enter a value, then click \"Save\".",
+      "v": true,
+      "vb": false,
+      "x": 0,
+      "y": 10
+    },
+    {
+      "id": "10:3",
+      "name": "id_multiline",
+      "ch": "Line one\nLine two",
+      "v": true,
+      "vb": false,
+      "x": 0,
+      "y": 20
+    },
+    {
+      "id": "10:50",
+      "name": "{skip}",
+      "ch": "Now decorative",
+      "v": true,
+      "vb": false,
+      "x": 0,
+      "y": 60
+    },
+    {
+      "id": "I10:10;20:30",
+      "name": "id_nested",
+      "ch": "Nested instance",
+      "v": true,
+      "vb": false,
+      "x": 0,
+      "y": 80
+    },
+    {
+      "id": "10:99",
+      "missing": true
+    },
+    {
+      "id": "10:55",
+      "name": "id_was_visible",
+      "ch": "Was visible",
+      "v": false,
+      "vb": false,
+      "x": 0,
+      "y": 100
+    }
+  ]
+}

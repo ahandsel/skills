@@ -1,0 +1,10 @@
+// https://github.com/DavidAnson/markdownlint-cli2
+{
+  "$schema": "https://raw.githubusercontent.com/DavidAnson/markdownlint-cli2/main/schema/markdownlint-cli2-config-schema.json",
+
+  // Eval case files (prompt.md and graders/*.md) follow the claude plugin eval format: a settings block, then plain text with no heading.
+  "config": {
+    "extends": "../../.markdownlint-cli2.jsonc",
+    "MD041": false,
+  },
+}

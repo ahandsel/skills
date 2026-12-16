@@ -1,0 +1,4 @@
+interface:
+  display_name: 'Japanese Polisher'
+  short_description: 'Polish Japanese docs or humanize AI-drafted Japanese'
+  default_prompt: 'Use $ja-polisher to polish this Japanese text while preserving its meaning, facts, and terminology.'
