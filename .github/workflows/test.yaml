@@ -63,6 +63,11 @@ jobs:
           done
           exit "${status}"
 
-      # Step 6: Run every bundled test
+      # Step 6: Generate the German locale
+      # An ai-commit test needs Git to print German messages, and it fails in CI when no such locale exists.
+      - name: Generate the German locale
+        run: sudo localedef -i de_DE -f UTF-8 de_DE.UTF-8
+
+      # Step 7: Run every bundled test
       - name: Run tests
         run: pnpm test
