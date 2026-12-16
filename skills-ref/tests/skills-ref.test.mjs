@@ -37,7 +37,7 @@ function cli(args) {
 test('--help prints usage and exits 0', () => {
   const { status, stdout } = cli(['--help']);
   assert.equal(status, 0);
-  assert.match(stdout, /validate <skill>/);
+  assert.match(stdout, /validate \[--claude\] <skill>/);
   assert.match(stdout, /read-properties/);
   assert.match(stdout, /to-prompt/);
 });
@@ -479,6 +479,120 @@ test('an unknown command is a usage error', () => {
   const { status, stderr } = cli(['nope']);
   assert.equal(status, 2);
   assert.match(stderr, /Unknown command/);
+});
+
+const CLAUDE_EXTRA =
+  'argument-hint: "[--fix] <file>"\narguments: file\nallowed-tools: Read Grep\n';
+
+test('validate accepts arguments and argument-hint without --claude, and requires neither', () => {
+  const root = skillDir({
+    'my-skill/SKILL.md': skillMd({ extra: CLAUDE_EXTRA }),
+    // Claude Code tolerates an unquoted hint, so only --claude reports it.
+    'unquoted/SKILL.md': skillMd({
+      name: 'unquoted',
+      extra: 'argument-hint: [file]\n',
+    }),
+  });
+  for (const folder of ['my-skill', 'unquoted']) {
+    const { status, stderr } = cli(['validate', join(root, folder)]);
+    assert.equal(status, 0, stderr);
+  }
+});
+
+test('validate --claude reports each missing Claude Code field', () => {
+  const root = skillDir({ 'my-skill/SKILL.md': skillMd() });
+  const { status, stderr } = cli([
+    'validate',
+    '--claude',
+    join(root, 'my-skill'),
+  ]);
+  assert.equal(status, 1);
+  for (const field of ['arguments', 'argument-hint', 'allowed-tools']) {
+    assert.ok(
+      stderr.includes(`Missing field that --claude requires: ${field}\n`),
+      stderr,
+    );
+  }
+});
+
+for (const [label, extra] of [
+  ['string values', CLAUDE_EXTRA],
+  [
+    'list values',
+    'argument-hint: "[file] [format]"\narguments: [file, out-format]\nallowed-tools:\n  - Read\n  - Bash(git status *)\n',
+  ],
+  [
+    'a skill that takes no arguments',
+    'argument-hint: (no arguments)\narguments: []\nallowed-tools: Read\n',
+  ],
+]) {
+  test(`validate --claude accepts ${label}`, () => {
+    const root = skillDir({ 'my-skill/SKILL.md': skillMd({ extra }) });
+    // The flag works on either side of the path.
+    for (const args of [
+      ['validate', '--claude', join(root, 'my-skill')],
+      ['validate', join(root, 'my-skill'), '--claude'],
+    ]) {
+      const { status, stderr } = cli(args);
+      assert.equal(status, 0, stderr);
+    }
+  });
+}
+
+for (const [field, value, expected] of [
+  ['arguments', '""', /'arguments' must be a space-separated string/],
+  ['arguments', '{a: b}', /'arguments' must be a space-separated string/],
+  ['arguments', 'issue, branch', /invalid names: "issue,"/],
+  ['arguments', '[$file, 1]', /invalid names: "\$file", 1\./],
+  ['argument-hint', '[file]', /Put the hint in quotes/],
+  ['argument-hint', '""', /'argument-hint' must be a non-empty string/],
+  ['allowed-tools', '[]', /'allowed-tools' must be a non-empty string or a/],
+  ['allowed-tools', '[Read, 1]', /'allowed-tools' must be a non-empty string/],
+]) {
+  test(`validate --claude rejects ${field}: ${value}`, () => {
+    const extra = CLAUDE_EXTRA.replace(
+      new RegExp(`^${field}: .*$`, 'm'),
+      () => `${field}: ${value}`,
+    );
+    const root = skillDir({ 'my-skill/SKILL.md': skillMd({ extra }) });
+    const { status, stderr } = cli([
+      'validate',
+      '--claude',
+      join(root, 'my-skill'),
+    ]);
+    assert.equal(status, 1);
+    assert.match(stderr, expected);
+    // One header line and one error line, so no other field is reported.
+    assert.equal(stderr.trimEnd().split('\n').length, 2, stderr);
+  });
+}
+
+test('read-properties prints arguments and argument-hint only with --claude', () => {
+  const root = skillDir({
+    'my-skill/SKILL.md': skillMd({ extra: CLAUDE_EXTRA }),
+  });
+  const path = join(root, 'my-skill');
+  const spec = {
+    name: 'my-skill',
+    description: 'A test skill',
+    'allowed-tools': 'Read Grep',
+  };
+  assert.deepEqual(JSON.parse(cli(['read-properties', path]).stdout), spec);
+  assert.deepEqual(
+    JSON.parse(cli(['read-properties', '--claude', path]).stdout),
+    { ...spec, 'argument-hint': '[--fix] <file>', arguments: 'file' },
+  );
+});
+
+test('to-prompt rejects --claude as a usage error', () => {
+  const { status, stderr } = cli(['to-prompt', '--claude', 'skills-ref']);
+  assert.equal(status, 2);
+  assert.match(stderr, /--claude works only with/);
+});
+
+test('the skills-ref skill passes its own --claude check', () => {
+  const { status, stderr } = cli(['validate', '--claude', 'skills-ref']);
+  assert.equal(status, 0, stderr);
 });
 
 // A skill is commonly reached through a symlink, so path classification has to follow one.

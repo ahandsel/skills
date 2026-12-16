@@ -6,8 +6,8 @@
 // * Upstream: https://github.com/agentskills/agentskills/tree/main/skills-ref (Apache 2.0).
 //   The upstream package is Python, so this script reimplements the CLI in Node rather than vendoring the original package.
 // Usage:
-//   node <skill-dir>/scripts/skills-ref.mjs validate <skill>
-//   node <skill-dir>/scripts/skills-ref.mjs read-properties <skill>
+//   node <skill-dir>/scripts/skills-ref.mjs validate [--claude] <skill>
+//   node <skill-dir>/scripts/skills-ref.mjs read-properties [--claude] <skill>
 //   node <skill-dir>/scripts/skills-ref.mjs to-prompt <skill> [skill...]
 //   node <skill-dir>/scripts/skills-ref.mjs --help
 //   node <skill-dir>/scripts/skills-ref.mjs --version
@@ -17,6 +17,9 @@
 // * to-prompt: an <available_skills> XML block on stdout.
 // * Exit codes: 0 = success, 1 = validation or parse error, 2 = usage or configuration error, such as a path that does not exist or a missing js-yaml.
 // Version history:
+// * v1.13 - 2026-12-16 - Accept the Claude Code field 'arguments'.
+//   Add '--claude': validate then requires 'arguments', 'argument-hint', and 'allowed-tools' and checks their values the way Claude Code reads them, and read-properties also prints 'arguments' and 'argument-hint'.
+//   Without the flag, every skill that passed before still passes.
 // * v1.12 - 2026-12-08 - Count the length of 'name', 'description', and 'compatibility' in Unicode code points, as the upstream Python library does, instead of UTF-16 code units, so an emoji counts as one character.
 //   Restrict 'name' to the ASCII letters, digits, and hyphens that the Agent Skills spec allows, so a name such as 'スキル' no longer validates.
 // * v1.11 - 2026-12-07 - Report a 'compatibility' value that is not a string as "must be a non-empty string", as every other string field does, so a sequence or mapping gets the message that SKILL.md promises.
@@ -48,7 +51,7 @@ import {
   resolve,
 } from 'node:path';
 
-const VERSION = '1.12';
+const VERSION = '1.13';
 const MAX_SKILL_NAME_LENGTH = 64;
 const MAX_DESCRIPTION_LENGTH = 1024;
 const MAX_COMPATIBILITY_LENGTH = 500;
@@ -60,10 +63,15 @@ const ALLOWED_FIELDS = new Set([
   'metadata',
   'compatibility',
   // Claude Code extensions.
-  // They are not in the Agent Skills spec, but Claude Code reads them from SKILL.md, and skills commonly set both, so treat them as accepted rather than as unexpected fields.
+  // They are not in the Agent Skills spec, but Claude Code reads them from SKILL.md, and skills commonly set them, so treat them as accepted rather than as unexpected fields.
   'argument-hint',
+  'arguments',
   'disable-model-invocation',
 ]);
+
+// The fields that '--claude' requires.
+// Claude Code itself treats each one as optional.
+const CLAUDE_FIELDS = ['arguments', 'argument-hint', 'allowed-tools'];
 
 class SkillError extends Error {}
 class ParseError extends SkillError {}
@@ -72,8 +80,8 @@ class ValidationError extends SkillError {}
 const HELP = `Node port of the Agent Skills reference library (validate, read-properties, to-prompt).
 
 Usage:
-  node <skill-dir>/scripts/skills-ref.mjs validate <skill>
-  node <skill-dir>/scripts/skills-ref.mjs read-properties <skill>
+  node <skill-dir>/scripts/skills-ref.mjs validate [--claude] <skill>
+  node <skill-dir>/scripts/skills-ref.mjs read-properties [--claude] <skill>
   node <skill-dir>/scripts/skills-ref.mjs to-prompt <skill> [skill...]
   node <skill-dir>/scripts/skills-ref.mjs --help
   node <skill-dir>/scripts/skills-ref.mjs --version
@@ -85,6 +93,10 @@ Commands:
 
 Arguments:
   <skill>  A skill directory, or a path to SKILL.md / skill.md.
+
+Options:
+  --claude  validate: also require the Claude Code fields arguments, argument-hint, and allowed-tools, and check their values.
+            read-properties: also print arguments and argument-hint.
 
 Exit codes:
   0  Success (valid skill, or JSON / XML printed).
@@ -322,7 +334,69 @@ function validateMetadataMap(value) {
   ];
 }
 
-function validateMetadata(metadata, skillDir = null) {
+// A name starts with a letter or an underscore, because '$0' and '$1' already mean an argument position.
+const ARGUMENT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+
+// An empty list is valid, and states that the skill takes no arguments.
+function validateArguments(value) {
+  const names =
+    typeof value === 'string' ? value.split(/\s+/).filter(Boolean) : value;
+  if (
+    !Array.isArray(names) ||
+    (typeof value === 'string' && names.length === 0)
+  ) {
+    return [
+      "Field 'arguments' must be a space-separated string of names or a list of names",
+    ];
+  }
+  const invalid = names.filter(
+    (name) => typeof name !== 'string' || !ARGUMENT_NAME_RE.test(name),
+  );
+  if (invalid.length === 0) {
+    return [];
+  }
+  return [
+    `Field 'arguments' has invalid names: ${invalid.map((name) => JSON.stringify(name)).join(', ')}. Use letters, digits, underscores, and hyphens, start with a letter or an underscore, and separate names with spaces.`,
+  ];
+}
+
+function validateArgumentHint(value) {
+  if (Array.isArray(value)) {
+    return [
+      "Field 'argument-hint' must be a non-empty string, but YAML reads an unquoted [hint] as a list. Put the hint in quotes.",
+    ];
+  }
+  return validateOptionalString(value, 'argument-hint');
+}
+
+// Claude Code accepts a string or a YAML list here, and the Agent Skills spec accepts only a string.
+function validateClaudeAllowedTools(value) {
+  const tools = Array.isArray(value) ? value : [value];
+  if (
+    tools.length === 0 ||
+    tools.some((tool) => typeof tool !== 'string' || !tool.trim())
+  ) {
+    return [
+      "Field 'allowed-tools' must be a non-empty string or a list of non-empty strings",
+    ];
+  }
+  return [];
+}
+
+function validateClaudeFields(metadata) {
+  const validators = {
+    arguments: validateArguments,
+    'argument-hint': validateArgumentHint,
+    'allowed-tools': validateClaudeAllowedTools,
+  };
+  return CLAUDE_FIELDS.flatMap((field) =>
+    Object.hasOwn(metadata, field)
+      ? validators[field](metadata[field])
+      : [`Missing field that --claude requires: ${field}`],
+  );
+}
+
+function validateMetadata(metadata, skillDir, { claude }) {
   const errors = [...validateMetadataFields(metadata)];
   if (!Object.hasOwn(metadata, 'name')) {
     errors.push('Missing required field in frontmatter: name');
@@ -340,7 +414,9 @@ function validateMetadata(metadata, skillDir = null) {
   if (Object.hasOwn(metadata, 'license')) {
     errors.push(...validateOptionalString(metadata.license, 'license'));
   }
-  if (Object.hasOwn(metadata, 'allowed-tools')) {
+  if (claude) {
+    errors.push(...validateClaudeFields(metadata));
+  } else if (Object.hasOwn(metadata, 'allowed-tools')) {
     errors.push(
       ...validateOptionalString(metadata['allowed-tools'], 'allowed-tools'),
     );
@@ -351,7 +427,7 @@ function validateMetadata(metadata, skillDir = null) {
   return errors;
 }
 
-function validate(skillDir) {
+function validate(skillDir, options) {
   if (!existsSync(skillDir)) {
     return [`Path does not exist: ${skillDir}`];
   }
@@ -371,7 +447,7 @@ function validate(skillDir) {
   try {
     const content = readFileSync(skillMd, 'utf8');
     const { metadata } = parseFrontmatter(content);
-    return validateMetadata(metadata, skillDir);
+    return validateMetadata(metadata, skillDir, options);
   } catch (error) {
     if (error instanceof ParseError) {
       return [error.message];
@@ -380,7 +456,7 @@ function validate(skillDir) {
   }
 }
 
-function propertiesToDict(props) {
+function propertiesToDict(props, { claude }) {
   const result = { name: props.name, description: props.description };
   if (props.license != null) {
     result.license = props.license;
@@ -390,6 +466,12 @@ function propertiesToDict(props) {
   }
   if (props.allowedTools != null) {
     result['allowed-tools'] = props.allowedTools;
+  }
+  if (claude && props.argumentHint != null) {
+    result['argument-hint'] = props.argumentHint;
+  }
+  if (claude && props.arguments != null) {
+    result.arguments = props.arguments;
   }
   if (props.metadata && Object.keys(props.metadata).length > 0) {
     result.metadata = props.metadata;
@@ -425,6 +507,8 @@ function readProperties(skillDir) {
     license: metadata.license,
     compatibility: metadata.compatibility,
     allowedTools: metadata['allowed-tools'],
+    argumentHint: metadata['argument-hint'],
+    arguments: metadata.arguments,
     metadata: coerceMetadataMap(metadata.metadata ?? {}),
   };
 }
@@ -472,9 +556,9 @@ function toPrompt(skillDirs) {
   return lines.join('\n');
 }
 
-function runValidate(skillPath) {
+function runValidate(skillPath, options) {
   const skillDir = resolveSkillDir(skillPath);
-  const errors = validate(skillDir);
+  const errors = validate(skillDir, options);
   if (errors.length > 0) {
     console.error(`❌ Validation failed for ${skillDir}:`);
     for (const error of errors) {
@@ -485,11 +569,11 @@ function runValidate(skillPath) {
   console.log(`✅ Valid skill: ${skillDir}`);
 }
 
-function runReadProperties(skillPath) {
+function runReadProperties(skillPath, options) {
   const skillDir = resolveSkillDir(skillPath);
   try {
     const props = readProperties(skillDir);
-    console.log(JSON.stringify(propertiesToDict(props), null, 2));
+    console.log(JSON.stringify(propertiesToDict(props, options), null, 2));
   } catch (error) {
     if (error instanceof SkillError) {
       console.error(`❌ Error: ${error.message}`);
@@ -521,26 +605,30 @@ async function main(argv) {
     console.log(VERSION);
     process.exit(0);
   }
-  const [command, ...rest] = argv;
+  const options = { claude: argv.includes('--claude') };
+  const [command, ...rest] = argv.filter((arg) => arg !== '--claude');
   if (!command) {
     usageError('Missing command.');
   }
   if (!['validate', 'read-properties', 'to-prompt'].includes(command)) {
     usageError(`Unknown command: ${command}`);
   }
+  if (options.claude && command === 'to-prompt') {
+    usageError('--claude works only with validate and read-properties.');
+  }
   await loadYamlParser();
   if (command === 'validate') {
     if (rest.length !== 1) {
       usageError('validate requires exactly one skill path.');
     }
-    runValidate(rest[0]);
+    runValidate(rest[0], options);
     return;
   }
   if (command === 'read-properties') {
     if (rest.length !== 1) {
       usageError('read-properties requires exactly one skill path.');
     }
-    runReadProperties(rest[0]);
+    runReadProperties(rest[0], options);
     return;
   }
   if (command === 'to-prompt') {
