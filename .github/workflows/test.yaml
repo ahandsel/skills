@@ -1,5 +1,5 @@
 # .github/workflows/test.yaml
-# Runs every bundled skill test with `pnpm test` (node --test '*/tests/*.test.mjs').
+# Validates every SKILL.md with skills-ref, then runs every bundled skill test with `pnpm test` (node --test '*/tests/*.test.mjs').
 #
 # This workflow only checks the code, and it never commits to the branch.
 # The tests create temporary Git repositories, so the job sets a throwaway Git identity.
@@ -54,6 +54,15 @@ jobs:
       - name: Install skills-ref dependencies
         run: npm ci --prefix skills-ref
 
-      # Step 5: Run every bundled test
+      # Step 5: Validate every skill, and report all failures before failing the step
+      - name: Validate skills
+        run: |
+          status=0
+          for skill in */SKILL.md; do
+            node skills-ref/scripts/skills-ref.mjs validate "$(dirname "${skill}")" || status=1
+          done
+          exit "${status}"
+
+      # Step 6: Run every bundled test
       - name: Run tests
         run: pnpm test
