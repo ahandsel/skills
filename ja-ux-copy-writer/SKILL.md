@@ -1,6 +1,7 @@
 ---
 name: ja-ux-copy-writer
 description: "Write Japanese UX copy from English UI strings and their context, following the repository's style guide, component guides, and existing copy. Single mode ranks three or more candidates for a string; table mode fills a Japanese column in a CSV or Markdown copy table without breaking Figma sync columns, and a bundled script checks placeholders and markup. Use to write, translate, or localize UI strings in Japanese. Use ja-polisher for Japanese docs. 使用トリガー: 'UI 文言を日本語化して', '画面文言の日本語案を出して'"
+license: MIT
 ---
 
 # Japanese UX copy writer

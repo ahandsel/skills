@@ -1,6 +1,7 @@
 ---
 name: script-auditor
 description: Audit helper scripts against a set of default script rules - no Python, Node.js `.mjs` modules or zsh by default, `--help` output, a top-of-file notes section (general notes, usage, output, version history), and status emojis - and bring them into compliance. A repository's own script rules override the defaults. Use when adding or reviewing a helper script, or to sweep a repository for scripts that do not follow the rules. Use skill-auditor instead to audit a whole skill.
+license: MIT
 ---
 
 # Script auditor skill

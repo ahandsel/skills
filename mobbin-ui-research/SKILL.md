@@ -1,6 +1,7 @@
 ---
 name: mobbin-ui-research
 description: Research UI/UX patterns with the Mobbin MCP server by turning product questions into concrete screen searches, and return screen references, pattern analysis, competitive UI audits, or design system primitives. Use when the user asks for a Mobbin search, UI research, screen examples, pattern research, a competitive comparison, or design system extraction. Use mobbin-get-reference instead to append curated Mobbin references to a specific Markdown spec file.
+license: MIT
 ---
 
 # Mobbin UI research skill

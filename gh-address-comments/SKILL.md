@@ -1,6 +1,7 @@
 ---
 name: gh-address-comments
 description: Work through the review and conversation comments on the open GitHub pull request for the current branch - fetch every comment with its resolved and outdated state, number and summarize what each one asks for, let the user pick which to address, then apply the fixes. Use when the user asks to address, handle, fix, or respond to review feedback or PR comments on their branch. Use gh-pr-reporter instead to only collect the comments, and audit-pr-comments to judge a saved review file.
+license: Apache-2.0. LICENSE.txt has the complete terms.
 ---
 
 # Address pull request comments

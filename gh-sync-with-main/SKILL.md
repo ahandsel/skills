@@ -1,6 +1,7 @@
 ---
 name: gh-sync-with-main
 description: Bring the current git branch up to date with commits from the main branch, or check whether it needs syncing without changing it. Use when the user asks to pull latest main, sync/refresh the branch, rebase onto main, merge main into a feature branch, or verify how far the branch is ahead of or behind main. Use gh-cli instead for a plain pull of the branch's own upstream.
+license: MIT
 ---
 
 # GitHub sync with main branch skill

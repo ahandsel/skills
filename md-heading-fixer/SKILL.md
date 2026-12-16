@@ -1,6 +1,7 @@
 ---
 name: md-heading-fixer
 description: Normalize Markdown heading levels so a file has a single H1 title and a gap-free H1 -> H2 -> H3 outline. A bundled script demotes extra H1s, removes skipped levels, converts setext headings to ATX, strips bold from headings, and can pin chosen sections to H2, clearing MD025 and MD001 lint errors. Use when a user asks to fix heading levels, the heading hierarchy, or multiple H1s, especially in Markdown imported from GitHub issues or Google Docs. Use general-en-polisher instead for prose style.
+license: MIT
 ---
 
 # Markdown heading fixer

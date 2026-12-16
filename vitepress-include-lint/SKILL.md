@@ -1,6 +1,7 @@
 ---
 name: vitepress-include-lint
 description: 'Verify VitePress Markdown include directives (`<!--@include: ...-->`) for strict comment formatting and valid target file paths. Use when users ask to check, lint, or validate `@include:` usage across VitePress docs.'
+license: MIT
 ---
 
 # VitePress include lint

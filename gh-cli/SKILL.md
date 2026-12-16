@@ -1,6 +1,7 @@
 ---
 name: gh-cli
 description: Run GitHub CLI (gh) commands for pull requests, issues, releases, workflow runs, and branches, with a confirmation before each write and an --auto flag to skip it. Use when the user asks for a gh command or a quick GitHub lookup or write, such as listing pull requests or creating an issue. Use gh-pr-generator to open a pull request, gh-sync-with-main to sync with main, gh-fix-ci for failing checks, gh-pr-reporter to collect comments, and gh-address-comments to address review comments.
+license: MIT
 ---
 
 # GitHub CLI skill

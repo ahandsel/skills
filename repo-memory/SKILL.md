@@ -1,6 +1,7 @@
 ---
 name: repo-memory
 description: Set up, add to, audit, and migrate a repository-scoped memory system (a memory/ folder of one-fact files indexed by memory/MEMORY.md) that Claude Code, Codex, and other coding agents share through git. Use when the user asks to set up repo memory, remember something for this repo, save a learning, audit or clean up memory files, or migrate an old MEMORY.md layout.
+license: MIT
 ---
 
 # Repository memory

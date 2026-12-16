@@ -1,6 +1,7 @@
 ---
 name: readability-editor
 description: Improve the readability and scannability of Markdown docs with plain language and clearer structure, while keeping technical accuracy. Use when the user asks to simplify wording, improve flow, reduce jargon, or rewrite docs for faster reading. It restructures text, and does not enforce house rules such as straight quotes, no contractions, the Oxford comma, and plain hyphens. Use general-en-polisher instead to enforce those rules or format raw links without restructuring the text.
+license: MIT
 ---
 
 # Readability editor

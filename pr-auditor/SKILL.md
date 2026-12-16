@@ -1,6 +1,7 @@
 ---
 name: pr-auditor
 description: Blunt merge audit of one branch or pull request, AI-written ones included. Treats the description, commits, replies, and CI results as claims to verify, runs the repository's checks in disposable worktrees, and reports severity-ranked findings and one merge verdict without editing the branch. Use to audit, review, or gate a pull request or branch, or when the user suspects AI-generated defects such as invented APIs or silent fallbacks. Use gh-pr-triage instead to triage all open pull requests.
+license: MIT
 ---
 
 # PR auditor

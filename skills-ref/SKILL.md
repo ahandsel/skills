@@ -1,6 +1,7 @@
 ---
 name: skills-ref
 description: Validate Agent Skills folders against the Agent Skills spec, print SKILL.md frontmatter as JSON, or emit an <available_skills> XML prompt block. Use when adding or reviewing a skill, checking SKILL.md frontmatter, or generating the available-skills XML for an agent prompt. Use skill-auditor instead for a full review of a skill's instructions, scripts, and docs.
+license: Apache-2.0. LICENSE has the complete terms.
 ---
 
 # Skills-ref

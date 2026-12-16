@@ -1,6 +1,7 @@
 ---
 name: skill-allowlist-syncer
 description: Sync the managed permission entries in `.claude/settings.json` with the repo's skill folders - a `Skill(<name>)` entry in `allow` per skill, and two `Bash(...)` entries per runnable skill script (repo-relative and wildcard), added to `ask` until a human promotes a read-only script - adding new entries and removing stale ones. Use when skills or skill scripts were added, renamed, or deleted, or to sync or check the skill allowlist. Use skill-auditor instead to review the skills themselves.
+license: MIT
 ---
 
 # Skill allowlist syncer skill

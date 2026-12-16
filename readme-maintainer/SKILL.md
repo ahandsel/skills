@@ -1,6 +1,7 @@
 ---
 name: readme-maintainer
 description: Maintain folder README.md files in one of two mutually exclusive modes, and keep skill folders free of README files. The default mode only audits and updates existing READMEs that are outdated; the --new flag, or an explicit request to create READMEs, only creates missing ones and never edits an existing file. Use after adding, moving, or renaming files or folders. Use readability-editor instead to rewrite a README's prose for plain language.
+license: MIT
 ---
 
 # README maintainer skill

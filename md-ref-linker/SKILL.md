@@ -1,6 +1,7 @@
 ---
 name: md-ref-linker
 description: Convert inline Markdown links, images, and autolinks into reference-style links labeled by their exact text, with one sorted definition block per section or at the end of the file. A bundled script checks or converts files, skipping code, HTML comments, front matter, anchor links, and tables of contents. Use when a user asks to convert inline links to reference links, tidy or move link definitions, or check a file for inline links. Use link-polisher instead to label raw URLs with page titles.
+license: MIT
 ---
 
 # Markdown reference link converter

@@ -1,6 +1,7 @@
 ---
 name: extract-copy-from-figma
 description: Extract UX copy and layer names from a Figma frame, page, or component using the Figma MCP server and emit a one-off Markdown copy table (English, Key, Description, Notes) for review, key naming, or localization. Use when a user provides a Figma URL and asks to pull text into a copy table for review, key naming, or localization. Use pull-figma-md instead for a Markdown snapshot table of the current Figma copy, and pull-figma-csv for a CSV file for spreadsheet editing and the push round trip.
+license: MIT
 ---
 
 # Figma UX copy extractor skill

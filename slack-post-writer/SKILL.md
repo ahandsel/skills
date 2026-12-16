@@ -1,6 +1,7 @@
 ---
 name: slack-post-writer
 description: Write and format Slack posts for pasting into the Slack composer. Convert mode proofreads a Markdown file and turns headings, emphasis, lists, tables, and links into Slack formatting with a bundled script. Write mode turns notes or a task file into a short post with a status label. Copy mode shares UX copy for review or developer handoff. Use when a user asks to make Markdown Slack-ready, or to draft a Slack post, update, or announcement. Use ux-copy-reviewer instead to proofread UX copy.
+license: MIT
 ---
 
 # Slack post writer skill

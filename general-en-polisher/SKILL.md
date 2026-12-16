@@ -1,6 +1,7 @@
 ---
 name: general-en-polisher
 description: Polish Markdown files to enforce core writing rules - straight quotes, no contractions, the Oxford comma, sentence case headings, plain hyphens, consistent capitalization and punctuation, simple wording, and no sentence split across a line break - then run link-polisher on the same files. Use when a user asks to polish, clean up, or style-check a Markdown file, or before committing prose changes. Use readability-editor instead to restructure a document for plain language and faster scanning.
+license: MIT
 ---
 
 # Style polisher skill

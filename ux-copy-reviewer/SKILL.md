@@ -1,6 +1,7 @@
 ---
 name: ux-copy-reviewer
 description: Proofread and edit English UX copy and string keys in a Markdown or CSV copy table - grammar, spelling, plain wording, sentence case, straight quotes, no contractions, plain hyphens, and key naming - with a bundled checker, and flag rows for human review without breaking Figma sync columns. Use to review, proofread, or polish UI strings, microcopy, or copy keys, including Figma pull tables. Use general-en-polisher instead for Markdown prose, and ja-ux-copy-writer for Japanese copy.
+license: MIT
 ---
 
 # UX copy reviewer skill

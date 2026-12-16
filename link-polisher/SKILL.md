@@ -1,6 +1,7 @@
 ---
 name: link-polisher
 description: 'Rewrite raw URLs in Markdown files as links labeled from the source: the Figma file name, or the GitHub issue or pull request title. A raw URL is a bare URL, an autolink, or a link whose text is the URL or a placeholder such as `Figma`. Use when a user adds or pastes a raw URL, asks to polish or format links, or when you see a bare Figma or GitHub link in a Markdown file. Other URLs stay as they are unless the user asks. Use md-ref-linker instead to convert links to reference style.'
+license: MIT
 ---
 
 # Link polisher skill

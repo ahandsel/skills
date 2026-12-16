@@ -1,6 +1,7 @@
 ---
 name: skill-auditor
 description: Audit agent skills that a commit, a branch, or the working tree adds or changes - each SKILL.md, its scripts and tests, and the docs that index it - against the repository rules and skill-design practice. Applies low-risk fixes, asks before risky ones, and proposes scripts for deterministic steps. Use when the user asks to audit, review, or optimize a skill, or to check the skills in a commit or pull request. Use script-auditor instead for scripts alone, and skills-ref for frontmatter alone.
+license: MIT
 ---
 
 # Skill auditor

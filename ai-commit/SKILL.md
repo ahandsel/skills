@@ -1,6 +1,7 @@
 ---
 name: ai-commit
 description: Draft and apply commit messages from git changes, following the repository's commit style guide or the bundled emoji default. Use when the user asks to commit changes (--auto for no questions), or to reword commit messages (--head for all unpushed commits, --commit <hash> for one past commit). Use gh-pr-generator instead to open a pull request.
+license: MIT
 ---
 
 # AI commit message drafter

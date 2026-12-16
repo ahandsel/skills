@@ -1,6 +1,7 @@
 ---
 name: audit-gh-branches
 description: Audit every local and remote Git branch in a repository, classify each as safe to delete, deletion candidate, needs rebase, ice, or keep active, and save unique work as dated notes. Read-only, using local Git data only. Use when the user asks to audit, classify, clean up, triage, or report on the Git branches of a repository. Use audit-gh-branch-deletion instead to verify in depth that one branch is safe to delete.
+license: MIT
 ---
 
 # Audit GitHub branches skill

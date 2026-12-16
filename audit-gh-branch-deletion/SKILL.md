@@ -1,6 +1,7 @@
 ---
 name: audit-gh-branch-deletion
 description: Verify that one Git branch holds no work missing from the base branch before it is deleted, including work that reached the base through a squash merge, rebase, reworded commit, or rebuilt pull request, and give a delete verdict backed by Git and GitHub evidence. Read-only. Use when the user asks whether a branch is safe to delete or was merged, or before deleting a branch that Git reports as not fully merged. Use audit-gh-branches instead to classify every branch in a repository.
+license: MIT
 ---
 
 # Branch deletion audit

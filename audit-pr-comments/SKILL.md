@@ -1,6 +1,7 @@
 ---
 name: audit-pr-comments
 description: Audit the comments in a PR review file with extreme scrutiny and annotate that same file in place with a verdict for each comment (keep, rewrite, remove, downgrade, escalate, merge, split, or request evidence), flagging unsupported claims, wrong severities, and false positives, then offer to fix the valid ones. Use when a user asks to audit or fact-check a PR review file. Use gh-pr-reporter instead to fetch GitHub comments into a file, and gh-address-comments to fix comments on a branch's PR.
+license: MIT
 ---
 
 # PR comment audit skill

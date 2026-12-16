@@ -1,6 +1,7 @@
 ---
 name: audit-gh-workflow
 description: Audit one GitHub Actions workflow file for correctness, shell bugs, security, robustness, and maintainability, verifying each claim against the file and the repository. Reports a verdict and numbered fixes, then edits only the fixes the user picks. A bundled script flags unpinned actions, missing timeouts and permissions, and script injection. Use when the user asks to audit, review, or harden a workflow file. Use gh-fix-ci instead to debug a failing run, and pr-auditor to audit a pull request.
+license: MIT
 ---
 
 # Audit a GitHub Actions workflow

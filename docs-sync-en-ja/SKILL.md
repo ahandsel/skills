@@ -1,6 +1,7 @@
 ---
 name: docs-sync-en-ja
 description: Audit two language trees of Markdown docs (by default `contents/en` and `contents/ja`) for drift and bring them back to parity after docs change. Use when a user asks whether the English and Japanese docs are in sync, or after adding, editing, moving, renaming, or deleting pages in either tree. Works for any pair of language folders that mirror each other.
+license: MIT
 ---
 
 # Sync EN and JA docs

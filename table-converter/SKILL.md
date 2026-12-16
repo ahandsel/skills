@@ -1,6 +1,7 @@
 ---
 name: table-converter
 description: Convert tables between CSV and Markdown, turn a Markdown table into a nested Markdown list, and lint CSV files with minimal quoting, using a bundled dependency-free script that keeps cell text and row order exactly as given. Use when a user asks to convert CSV to a Markdown table, convert a Markdown table to CSV, turn a table into a bulleted or nested list, map table columns to a CSV template such as key_name,en,comment, or clean up, lint, or fix the quoting of a CSV file.
+license: MIT
 ---
 
 # Table converter skill

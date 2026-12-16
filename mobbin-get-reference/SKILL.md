@@ -1,6 +1,7 @@
 ---
 name: mobbin-get-reference
 description: Given a Markdown spec file, derive what UI it describes, search Mobbin for similar real-world app screens through the Mobbin MCP server, and append the matches as a `## Mobbin references` table to the spec file. Use when a user points at a spec, PRD, or design doc and asks to find, gather, or attach similar UI, design references, or inspiration from Mobbin. Use mobbin-ui-research instead for open-ended UI pattern research, competitive audits, or synthesis that is not attached to a spec file.
+license: MIT
 ---
 
 # Mobbin UI reference gatherer skill

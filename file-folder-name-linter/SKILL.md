@@ -1,6 +1,7 @@
 ---
 name: file-folder-name-linter
 description: Lint repository file and folder names for format compliance - kebab-case names, .yaml instead of .yml, and optional dated folders such as notes/YYYY-MM-DD-<name>.md - using a JSON config with generic defaults. Use when users ask to check naming conventions, enforce file extensions, validate date-prefixed notes, or sweep a repo for non-compliant paths.
+license: MIT
 ---
 
 # File and folder name linter

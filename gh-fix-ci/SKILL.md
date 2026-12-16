@@ -1,6 +1,7 @@
 ---
 name: gh-fix-ci
 description: Debug and fix failing GitHub Actions checks on a pull request - inspect the checks and logs with the gh CLI, summarize each failure with a log snippet, draft a fix plan, and implement it only after the user approves. Use when the user asks why CI is red, to debug or fix failing PR checks, or to get a pull request's checks passing. Checks from external CI providers are reported by URL only. Use audit-gh-workflow instead to review a workflow file itself.
+license: Apache-2.0. LICENSE.txt has the complete terms.
 ---
 
 # Fix failing CI checks

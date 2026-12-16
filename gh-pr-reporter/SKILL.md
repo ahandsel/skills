@@ -1,6 +1,7 @@
 ---
 name: gh-pr-reporter
 description: Fetch every comment on a GitHub pull request - reviews, inline comments with their resolved and outdated state, and general comments - into one Markdown report, without judging them. Accepts a PR number, `owner/repo#n`, or a pull request URL. Use when a user wants to read, collect, or save every comment on a PR in one place. Use audit-pr-comments instead to judge the comments in a saved review file, and gh-address-comments to apply fixes for the current branch's pull request.
+license: MIT
 ---
 
 # gh PR reporter skill

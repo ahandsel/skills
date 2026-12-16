@@ -1,6 +1,7 @@
 ---
 name: public-repo-auditor
 description: Audit a repository before it is made public under a personal account - flag confidential terms, code names, client names, secrets, internal hosts, and stray private files, confirm each finding with the owner in a decision table, and apply only the agreed edits. A bundled script reads term lists from a private config file. Use when the user asks to publish, open-source, or leak-check a repository, or to scrub confidential terms or secrets. Use pr-auditor instead to audit a branch before a merge.
+license: MIT
 ---
 
 # Public repository auditor

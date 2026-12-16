@@ -1,6 +1,7 @@
 ---
 name: push-figma-csv
 description: "Push edited UX copy and layer names from a sync CSV made by pull-figma-csv back into Figma through the Figma MCP server. After a preview and the user's confirmation, it writes each TODO: row's English text and Key to the layer that its Figma ID names, then marks the row Pushed. Use when a user asks to push, sync, or write copy or keys back into Figma. It is the only Figma push skill: copy in a Markdown table must first be pulled into a sync CSV with pull-figma-csv."
+license: MIT
 ---
 
 # Figma CSV push skill

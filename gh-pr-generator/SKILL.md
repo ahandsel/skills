@@ -1,6 +1,7 @@
 ---
 name: gh-pr-generator
 description: Draft a pull request title and body from the branch diff, following the repository's template and title style, run the repository's checks, and open the pull request with the gh CLI. Supports --auto (no questions), --update (refresh the open pull request's body), and --draft. Use when a user asks to open, create, raise, or draft a pull request, or to refresh the description of the current branch's pull request. Use gh-cli instead for other gh commands, such as listing or viewing pull requests.
+license: MIT
 ---
 
 # GitHub PR generator

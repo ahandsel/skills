@@ -1,6 +1,7 @@
 ---
 name: calendar-event-generator
 description: Turn a file that describes plans (a trip itinerary note, a booking confirmation PDF or email, a schedule, or a CSV) into iCalendar (.ics) files for Apple Calendar, with every useful detail in each event - correct time zones, addresses and Google Maps links, confirmation numbers, reminders, and the booking PDFs attached. Use this skill whenever the user wants calendar events, an .ics or iCal file, to "add this to my calendar", or to import an itinerary, schedule, or booking into a calendar, even if they do not say "ics" or "iCal".
+license: MIT
 ---
 
 # Calendar event generator

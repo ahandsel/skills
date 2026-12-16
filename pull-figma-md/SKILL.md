@@ -1,6 +1,7 @@
 ---
 name: pull-figma-md
 description: Pull UX copy and text layer names from a Figma frame, page, or component into a `## Figma sync` table (Figma ID, Key, English, Status) in a Markdown file, as a read-only snapshot of the current Figma copy. Use when a user gives a Figma URL and asks to pull text into a Markdown file. Use extract-copy-from-figma instead for a one-off copy table (English, Key, Description, Notes) for review, key naming, or localization, and pull-figma-csv for a CSV that push-figma-csv can push back to Figma.
+license: MIT
 ---
 
 # Figma sync pull skill

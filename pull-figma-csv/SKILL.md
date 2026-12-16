@@ -1,6 +1,7 @@
 ---
 name: pull-figma-csv
 description: "Pull UX copy and text layer names from a Figma frame, page, or component into a sync CSV (Key, English, Status, Figma ID, Figma URL) for spreadsheet review and the push round trip with push-figma-csv, or refresh an existing one. Use when a user gives a Figma URL and asks for its text as a CSV file, or asks to re-pull a sync CSV. Use pull-figma-md instead for a Markdown snapshot table of the current copy, and extract-copy-from-figma for a one-off copy table for review or localization."
+license: MIT
 ---
 
 # Figma CSV pull skill

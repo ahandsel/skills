@@ -1,6 +1,7 @@
 ---
 name: gh-pr-triage
 description: Triage every open pull request in a GitHub repository for human review - one review subagent per pull request checks its sync with the base, reviews its files by lens (code, copy, docs, or CI), audits its comments, and writes a report, then a master checklist orders them by readiness. Read-only on GitHub and every branch. Use when the user asks to review or triage all open PRs, find which are ready to merge, or prep them for human review. Use pr-auditor instead to audit one pull request.
+license: MIT
 ---
 
 # Open pull request triage
