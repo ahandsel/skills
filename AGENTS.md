@@ -62,8 +62,10 @@ The wildcard form also matches any other file at the same relative path, so prom
 ## Skill conventions
 
 * Name each skill folder in kebab-case, and make the `name` field in the `SKILL.md` frontmatter match the folder name.
-* Give every `SKILL.md` a `name` and a `description` in its frontmatter.
-  The description says what the skill does and when to use it, because agents decide whether to load the skill from that text alone.
+  Choose a name that describes the task, because Codex CLI 0.176.0 and later lists only skill names by default and matches a task against them.
+* Give every `SKILL.md` a `name`, a `description`, and a `license` in its frontmatter.
+  The description says what the skill does and when to use it, because Claude Code decides whether to load the skill from that text.
+  The license is `MIT`, or the upstream license for an adapted skill, because a skill that is installed on its own leaves the root `LICENSE` file behind.
 * Keep `SKILL.md` focused on the workflow, and move long reference material into `references/`.
 * Make each skill stand alone, so it still works when it is copied or linked into another project on its own.
   * Its scripts use only Node.js built-ins.
@@ -75,6 +77,8 @@ The wildcard form also matches any other file at the same relative path, so prom
 * Give every helper script focused tests in `<skill-name>/tests/<name>.test.mjs`, which `pnpm test` runs.
 * Keep a skill adapted from an upstream project under the upstream license file, credit the upstream in a Credits section, and note the changes in every file you modify.
 * List every skill in the matching table of the README `Skills` section.
+  When a skill needs a signed-in CLI, an MCP server, or another skill, also list it in the README `Requirements` section.
+* Keep every skill folder at the repository root, because the README install commands and the links of existing users depend on that path.
 * Validate a new or changed skill with `node skills-ref/scripts/skills-ref.mjs validate <skill-name>`.
 
 
@@ -111,7 +115,7 @@ Run `pnpm lint` and `pnpm test` before every commit, and review the diff that th
 * `calendar-event-generator/evals/.markdownlint-cli2.jsonc` extends the root config and turns off `MD041` for the eval cases.
   Their `prompt.md` and grader files follow the claude plugin eval format, which is a settings block followed by plain text with no heading.
 * `.github/workflows/lint.yaml` runs `pnpm lint` on pull requests and on pushes to `main`, and fails when the lint step changes a tracked file.
-* `.github/workflows/test.yaml` runs `pnpm test` on pull requests and on pushes to `main`.
+* `.github/workflows/test.yaml` validates every `SKILL.md` with `skills-ref` and runs `pnpm test` on pull requests and on pushes to `main`.
 
 
 ## Writing style
