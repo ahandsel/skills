@@ -82,11 +82,11 @@ Pick another skill from the tables below, and see [Install](#install) for projec
 
 ### Skill authoring
 
-| Skill                                             | Description                                                                                                                     |
-| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| [skill-allowlist-syncer](skill-allowlist-syncer/) | Sync the `Skill(...)` entries, and two `Bash(...)` entries per skill script, in `.claude/settings.json` with the skill folders. |
-| [skill-auditor](skill-auditor/)                   | Audit new or changed skills, their scripts, and the docs that index them, and propose scripts to automate them.                 |
-| [skills-ref](skills-ref/)                         | Validate skill folders against the Agent Skills spec, print frontmatter as JSON, or emit an XML prompt block.                   |
+| Skill                                             | Description                                                                                                                                |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| [skill-allowlist-syncer](skill-allowlist-syncer/) | Sync the `Skill(...)` entries, and two `Bash(...)` entries per skill script, in `.claude/settings.json` with the skill folders.            |
+| [skill-auditor](skill-auditor/)                   | Audit new or changed skills, their scripts, and the docs that index them, and propose scripts to automate them.                            |
+| [skills-ref](skills-ref/)                         | Validate skill folders against the Agent Skills spec, generate Claude Code fields, print frontmatter as JSON, or emit an XML prompt block. |
 
 
 ### Design research and Figma
