@@ -24,7 +24,8 @@ The report ends with every style guide it discovers in the repo (`AGENTS.md`, `C
 2. **`.yaml` not `.yml`** (`yamlExtension`, on by default).
    Any file ending in `.yml` is flagged with a `.yaml` suggestion.
    This is the only rule the linter can auto-fix.
-   Files that their tool reads only under the `.yml` name, such as `bitbucket-pipelines.yml`, `.gitlab-ci.yml`, and `.travis.yml`, are in the default ignore list, so they are never flagged or renamed.
+   Files that their tool finds under the `.yml` name, such as `.gitlab-ci.yml`, `appspec.yml`, and the `database.yml` of Rails, are in the default ignore list, so they are never flagged or renamed.
+   The list cannot name every tool, so check the planned renames before a fix (see step 5 of the workflow).
 3. **Dated folders** (`datedFolders`, empty by default).
    Each entry names a folder whose contents carry a date prefix, such as a `notes/` folder.
    * Files directly in the folder must match `YYYY-MM-DD-<kebab-name>.<ext>`.
@@ -34,7 +35,9 @@ The report ends with every style guide it discovers in the repo (`AGENTS.md`, `C
    * Files deeper down do not need the date prefix, but must still match `<kebab-name>.<ext>`.
      A name there that starts like a date must use the full `YYYY-MM-DD-` form, so `2026-6-26-report.md` fails.
    * Deeper folders, such as `notes/2026-06-26-config/img/`, follow the kebab-case rule.
+   * Every date prefix must be a real date, so `notes/2026-02-30-foo.md` fails.
    * `extensions` limits the allowed extensions; leave it out to allow any single extension.
+     The `.yaml` rule also applies here, unless the list names `yml`, or names neither `yml` nor `yaml`.
 
 <!-- path-check: on -->
 
@@ -56,7 +59,8 @@ It then merges one override over it, key by key, so a key in the override replac
 | `ignorePaths`            | string[] | `[]`                                                | Skip repo-relative paths that match these globs.           |
 | `datedFolders`           | object[] | `[]`                                                | Folders with dated contents: `{ "folder", "extensions" }`. |
 
-An unknown key, a wrong type, or invalid JSON is a configuration error (exit `2`), so a typo never silently disables a rule.
+An unknown key, a wrong type, invalid JSON, or a `datedFolders` entry that matches no folder is a configuration error (exit `2`), so a typo never silently disables a rule.
+An override of `ignoreBasenames` replaces the whole default list, so copy the default names that the repository still needs, above all the `.yml` names that a tool looks for.
 
 For example, this `.file-folder-names.json` turns on a dated `notes/` folder and skips a vendored folder:
 
@@ -81,9 +85,13 @@ Out of scope by default:
   It checks tracked files that still exist on disk, and untracked files that `.gitignore` does not exclude, so a file renamed outside git is checked under its new name.
 * Standard repo docs and skill definitions anywhere in the tree, such as `README.md`, `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, `LICENSE`, `CHANGELOG.md`, and `NOTICE`.
 * Fixed-name toolchain files, such as `Makefile`, `Dockerfile`, and `Brewfile`.
-* CI files that their tool reads only under the `.yml` name: `bitbucket-pipelines.yml`, `.gitlab-ci.yml`, and `.travis.yml`.
+* Files that their tool finds under the `.yml` name:
+  * CI and deployment: `bitbucket-pipelines.yml`, `.gitlab-ci.yml`, `.travis.yml`, `appveyor.yml`, `.appveyor.yml`, `appspec.yml`, and `buildspec.yml`.
+  * Rails: `database.yml`, `cable.yml`, and `storage.yml`.
 * Package manager files, such as `package.json`, `pnpm-lock.yaml`, and `tsconfig*.json`.
 * Dotfiles and dot-folders, such as `.gitignore`, `.github/`, and `.vscode/`.
+
+A file that is out of scope by its name does not hide its folder: `My Folder/` is flagged even when it holds only a `README.md`.
 
 
 ## Quick start
@@ -110,7 +118,7 @@ Exit codes:
 
 * `0` - no violations found.
 * `1` - one or more violations.
-* `2` - configuration error (not a git checkout, an invalid config, an unreadable `.namelintignore`, an unknown option, a path that matches no file or lies outside the repository, and so on).
+* `2` - configuration error (not a git checkout, an invalid config, an unreadable `.namelintignore`, an unknown option, a path that matches no file or lies outside the repository, a `datedFolders` entry that matches no folder, and so on).
 
 
 ## Workflow
@@ -128,7 +136,10 @@ Exit codes:
 4. **Report.**
    Summarize which paths violate which rule, and which violations are auto-fixable.
 5. **Fix.**
-   * **`.yml` files:** run with `--fix` to rename them to `.yaml`.
+   * **`.yml` files:** show the user every planned rename from the report (old name and new name), and ask for confirmation before you run `--fix`.
+     Check each file first: when a tool finds the file by its `.yml` name, such as a framework config or a test fixture, the rename breaks that tool without an error.
+     Say which files look like that, and add them to `.namelintignore` instead of renaming them.
+     After the user confirms, run with `--fix`, which renames every `.yml` file that is still in the report to `.yaml`.
      It renames a tracked file with `git mv`, which stages the rename, so the re-lint in step 6 sees the new name.
      After the renames, it searches tracked and unignored files for each old basename with `git grep -F`, and prints every hit under the rename as a `⚠️ <path>:<line>: <text>` line (the `references` list of each `fixed` entry in `--json`).
      Update each listed reference in the same change, such as a `Makefile` target, a workflow path, or a README link.
@@ -150,7 +161,7 @@ Exit codes:
 
 * [default-config.json](default-config.json) holds the generic defaults: kebab-case and `.yaml` on, standard ignore lists, and no dated folders.
 * [scripts/lint-names.mjs](scripts/lint-names.mjs) scans tracked files, untracked files that `.gitignore` does not exclude, and the folders they live in, applies the configured rules, and prints a per-rule report or JSON.
-  It reads files for discovery and only writes when `--fix` is passed; in that case, the only change is the `.yml` to `.yaml` rename, through `git mv` for a tracked file.
+  It reads files for discovery and only writes when `--fix` is passed, which needs the user's confirmation; in that case, the only change is the `.yml` to `.yaml` rename, through `git mv` for a tracked file.
   After `--fix`, it prints every remaining reference to each old name as a ⚠️ line.
 * [tests/lint-names.test.mjs](tests/lint-names.test.mjs) covers the defaults, config loading, the dated-folder rule, and the `--fix` renames and reference warnings.
   Run it with `node --test '<skill-dir>/tests/*.test.mjs'`.
