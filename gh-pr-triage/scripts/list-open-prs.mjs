@@ -12,6 +12,10 @@
 //   branch is 0 commits behind, `sync recommended (merge)` when it is behind and someone has already
 //   reviewed it (a rebase would rewrite commits the reviewers saw), and `sync recommended (rebase)`
 //   otherwise. A failed compare call gives `unknown`, and the run keeps going.
+// * GitHub computes `mergeable` in the background, so a first read often returns `UNKNOWN`. The
+//   script waits once and reads those pull requests again. One that is still `UNKNOWN` is classed
+//   `unknown` with a problem, because it may hide a conflict. The wait is 5 seconds, or the number of
+//   milliseconds in LIST_OPEN_PRS_WAIT_MS, which the tests set to 0.
 // * The compare head is the branch name for a same-repository pull request and `<fork-owner>:<branch>`
 //   for a cross-repository one. When the fork was deleted, gh returns no head repository owner, so
 //   the head commit (`headRefOid`) is compared instead, because the bare branch name would name a
@@ -34,12 +38,16 @@
 //   carries `limitReached` and a `warnings` list next to the pull requests.
 // * stderr: ✅ / ⚠️ / ❌ status lines, including the warnings.
 // * Exit codes: 0 = every pull request was triaged (also when none are open), 1 = at least one pull
-//   request could not be fully triaged (for example, its compare call failed, or a `--pr` number
-//   is not an open pull request), 2 = usage error,
+//   request could not be fully triaged (for example, its compare call failed, GitHub did not report
+//   whether it has conflicts, or a `--pr` number is not an open pull request), 2 = usage error,
 //   `gh` missing or not signed in, or the repository could not be resolved. A listing that reaches
 //   `--limit` warns but does not change the exit code, because it may hold exactly that many.
 //
 // Version history:
+// * v1.3 - 2026-12-17 - Read a pull request whose `mergeable` is `UNKNOWN` once more after a short wait,
+//   and class it `unknown` with a problem when GitHub still has no answer, instead of recommending a
+//   sync and hiding a conflict. Set the exit code instead of calling process.exit() after the report,
+//   which cut piped output at 64 KB on macOS and dropped pull requests.
 // * v1.2 - 2026-12-08 - Request `headRefOid`, and compare a cross-repository pull request whose fork
 //   was deleted (no `headRepositoryOwner`) by its head commit instead of by its branch name in the base
 //   repository, which classed such a pull request from a `main` branch as up to date. Without a head
@@ -74,6 +82,9 @@ const PR_FIELDS = [
 
 // `gh pr view` also returns a closed or merged pull request, so it reads the state too.
 const VIEW_FIELDS = `${PR_FIELDS},state`;
+
+const MERGE_FIELDS = 'number,mergeable,mergeStateStatus';
+const MERGE_WAIT_MS = Number(process.env.LIST_OPEN_PRS_WAIT_MS ?? 5000);
 
 const COMPARE_JQ = '{ahead: .ahead_by, behind: .behind_by, status: .status}';
 
@@ -296,10 +307,20 @@ function encodeRef(ref) {
   return encodeURIComponent(ref).replace(/%2F/gi, '/').replace(/%3A/gi, ':');
 }
 
+// GitHub reports `UNKNOWN` until it has computed the test merge.
+function mergeStateKnown({ mergeable, mergeStateStatus }) {
+  return (
+    mergeable === 'MERGEABLE' ||
+    mergeable === 'CONFLICTING' ||
+    mergeStateStatus === 'DIRTY'
+  );
+}
+
 function classifySync({ compare, mergeable, mergeStateStatus, reviewed }) {
   if (mergeable === 'CONFLICTING' || mergeStateStatus === 'DIRTY')
     return 'conflicts likely';
-  if (!compare) return 'unknown';
+  if (!compare || !mergeStateKnown({ mergeable, mergeStateStatus }))
+    return 'unknown';
   if (compare.behind === 0) return 'up to date';
   return reviewed ? 'sync recommended (merge)' : 'sync recommended (rebase)';
 }
@@ -401,6 +422,12 @@ function triagePr(repo, pr, args, lensRules) {
     }
   }
 
+  if (!mergeStateKnown(pr)) {
+    problems.push(
+      'GitHub has not computed whether this pull request conflicts with its base; read it again later',
+    );
+  }
+
   const reviewed =
     Array.isArray(pr.latestReviews) && pr.latestReviews.length > 0;
   return {
@@ -430,6 +457,36 @@ function triagePr(repo, pr, args, lensRules) {
     filesByLens,
     problems,
   };
+}
+
+// Read the merge state of the pull requests that came back as `UNKNOWN` once more.
+// The first read makes GitHub compute it, so one short wait is usually enough.
+function refreshMergeState(repo, prs, args) {
+  const unknown = prs.filter((pr) => !mergeStateKnown(pr));
+  if (unknown.length === 0) return;
+  console.error(
+    `⏳ GitHub is still computing the merge state of ${unknown.length} pull request(s); reading it again.`,
+  );
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, MERGE_WAIT_MS);
+  const reads =
+    args.prs.length > 0
+      ? unknown.map((pr) => ['pr', 'view', String(pr.number)])
+      : [['pr', 'list', '--state', 'open', '--limit', String(args.limit)]];
+  for (const read of reads) {
+    const result = ghJson(
+      [...read, '--repo', repo, '--json', MERGE_FIELDS],
+      `gh ${read[0]} ${read[1]}`,
+    );
+    // A failed read leaves the state unknown, and triagePr reports that as a problem.
+    if (!result.ok) continue;
+    for (const fresh of [result.data].flat()) {
+      const pr = unknown.find((candidate) => candidate.number === fresh.number);
+      if (pr) {
+        pr.mergeable = fresh.mergeable;
+        pr.mergeStateStatus = fresh.mergeStateStatus;
+      }
+    }
+  }
 }
 
 function cell(text) {
@@ -533,6 +590,8 @@ function run(args) {
   }
   prs.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
 
+  refreshMergeState(repo, prs, args);
+
   const lensRules = buildLensRules(args.lenses);
   const pullRequests = prs.map((pr) => triagePr(repo, pr, args, lensRules));
   return {
@@ -582,10 +641,11 @@ function main() {
     console.error(
       `⚠️ Triaged ${count} open pull request(s); ${incomplete} incomplete.`,
     );
-    process.exit(1);
+    // Not process.exit(): it would cut a piped report at 64 KB on macOS.
+    process.exitCode = 1;
+    return;
   }
   console.error(`✅ Triaged ${count} open pull request(s) in ${report.repo}.`);
-  process.exit(0);
 }
 
 main();
