@@ -54,6 +54,8 @@ Read it as it stands now, not the last committed version or a version you rememb
    * For each package script the workflow calls, confirm that it exists, and run it when it is safe and read-only.
    * Confirm that every file, path, and local action the workflow references exists in the working tree.
    * Trace or dry-run the shell logic in `run` blocks where you can do so safely.
+   * When the file comes from a pull request of a fork or of an author you do not trust, or the caller asks for an inspection-only audit, run none of its package scripts or `run` blocks.
+     Trace them by reading, and record what you could not test under Open questions.
    * When a claim cannot be tested, do not assume it is fine: say what you could not verify and why, and record it under Open questions.
 5. **Check the five categories** below, and give each finding a severity.
 6. **Write the report and the fix menu** in the format below, then stop and wait for the user to choose.
@@ -148,14 +150,19 @@ node <skill-dir>/scripts/inventory-workflow.mjs <workflow-file>... [--json] [--r
 
 * Flags `uses:` refs that are not pinned to a full commit SHA (a warning for `actions/` and `github/` actions, a failure for others), docker images without a digest, and local actions or reusable workflows that do not exist.
 * Flags jobs without `timeout-minutes`, jobs without `permissions` when the workflow sets none at the top level, `write-all` permissions, `pull_request_target` and `workflow_run` triggers, and checkouts of pull request code in those privileged workflows.
+  It flags the same checkouts under `issue_comment`, which runs with a write token and secrets for a comment that anyone can post.
   A checkout is a `ref:` that names the pull request head, `merge_commit_sha`, or `refs/pull/<n>/head` or `/merge`, or a `run` script that calls `gh pr checkout` or fetches `pull/<n>/head`.
-* Flags untrusted `github.event.*` and `github.head_ref` values anywhere inside a `${{ }}` expression in `run` scripts and `actions/github-script` scripts, including `format()` arguments, bracket access, and `toJSON(github.event)`.
+* Flags untrusted `github.event.*` and `github.head_ref` values anywhere inside a `${{ }}` expression in `run` scripts and `actions/github-script` scripts, including `format()` arguments, bracket access, `toJSON(github.event)`, and `toJSON(github)`.
   It skips numbers, IDs, SHAs, booleans such as `head.repo.fork`, and `github.event.action`, except under `inputs` and `client_payload`.
 * Flags `${{ inputs.* }}` in the same scripts as a warning, like `github.event.inputs.*`, because callers choose those values.
   Notes `${{ env.* }}` there, because the value is pasted into the script text before it runs; reading `"$NAME"` in the shell is safer.
+  When an `env:` mapping sets that variable from an untrusted value, the finding is a failure, and from an `inputs` value, a warning.
 * Flags `pnpm`, `npm`, and `yarn` script names that the nearest `package.json` does not define, honoring `working-directory`, and `./` paths in `run` scripts that do not exist.
 * Runs `actionlint` when it is on PATH and adds its errors as failures; otherwise the report says it did not run.
-* Uses line-based heuristics with no YAML parser, so it reads block-style YAML, plus a one-line flow-style `on:` value.
+* Uses a small line model with no full YAML parser.
+  It reads block style, flow collections (also wrapped over lines), scalars and expressions that continue on the next lines, and values behind an anchor.
+* Warns about everything that it could not read, such as an alias, an `on:` with no trigger, or a step with no `run` or `uses` value.
+  Audit each of those places by hand, because no other check ran there.
 * Exit codes: `0` with no failures or warnings, `1` with at least one, and `2` for a usage error, a missing file, or a file with no `jobs:` key.
 
 
