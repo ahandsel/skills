@@ -10,11 +10,16 @@
 //   after a squash merge are leads, while a plain squash merge, a squash-merged rename, and a later
 //   base edit stay accounted. Also covers blank and spaces-only lines, and a file that the branch
 //   deleted but the base renamed.
+// * Covers the three-way merge check (a line that the base has in another place), edits in a merge
+//   commit as the only lead, a worktree whose folder is missing, a tag with the name of the branch,
+//   and a long report that a slow reader takes from a pipe.
 // Usage:
 //   node --test '<skill-dir>/tests/*.test.mjs'
 // Output:
 // * node:test results; each test creates and removes its own temporary git repositories.
 // Version history:
+// * v1.3 - 2026-12-17 - Add tests for the three-way merge check, a merge edit as the only lead, a
+//   missing worktree folder, a tag with the name of the branch, and piped output.
 // * v1.2 - 2026-12-08 - Add tests for commits that undo work after a squash merge, whitespace-only
 //   lines, and a file that the branch deleted but the base renamed.
 // * v1.1 - 2026-12-08 - Add tests for duplicated lines, unchanged base files, new and empty files,
@@ -101,6 +106,12 @@ function makeRepo(files = { 'a.txt': 'one\ntwo\nthree\n' }) {
   git(root, 'init', '-q');
   commit(root, 'initial', files);
   return root;
+}
+
+function tempDir() {
+  const dir = mkdtempSync(join(tmpdir(), 'branch-deletion-dir-'));
+  roots.push(dir);
+  return dir;
 }
 
 function check(root, ...args) {
@@ -320,6 +331,25 @@ test('a merge commit with its own conflict resolution is a lead', () => {
   assert.equal(report.merges.length, 1);
   assert.equal(report.merges[0].remergeDiff, 'has-edits');
   assert.deepEqual(report.merges[0].files, ['a.txt']);
+});
+
+test('edits in a merge commit are a lead even when every file is identical on the base', () => {
+  const root = makeRepo({ 'a.txt': 'shared line\n' });
+  git(root, 'switch', '-q', '-c', 'other');
+  commit(root, 'other edit', { 'a.txt': 'other version\n' });
+  git(root, 'switch', '-q', '-c', 'feature', 'main');
+  commit(root, 'feature edit', { 'a.txt': 'feature version\n' });
+  assert.notEqual(g(root, 'merge', '-q', 'other').status, 0);
+  write(root, { 'a.txt': 'resolved by hand\n' });
+  git(root, 'add', 'a.txt');
+  git(root, 'commit', '-q', '--no-edit');
+  squashMerge(root);
+  const { status, report } = check(root, '--branch', 'feature');
+  assert.equal(file(report, 'a.txt').kind, 'identical');
+  assert.equal(report.files.filter((f) => f.result === 'lead').length, 0);
+  assert.equal(report.merges[0].result, 'lead');
+  assert.equal(report.leadCount, 1);
+  assert.equal(status, 1);
 });
 
 test('local checks report worktrees, stashes, copies, and the -d prediction', () => {
@@ -662,4 +692,177 @@ test('--help prints usage and exits 0', () => {
   });
   assert.equal(result.status, 0);
   assert.match(result.stdout, /^Usage: node compare-branch-content\.mjs/);
+});
+
+const ROUTES = [
+  "app.get('/admin', (req, res) => {",
+  '  res.send(adminPage());',
+  '});',
+  "app.get('/billing', (req, res) => {",
+  '  res.send(billingPage());',
+  '});',
+];
+const GUARD = '  requireLogin(req);';
+const lines = (...parts) => `${parts.flat().join('\n')}\n`;
+
+test('a line that the base added in another place is a lead, not landed', () => {
+  const root = makeRepo({ 'routes.js': lines(ROUTES) });
+  git(root, 'switch', '-q', '-c', 'feature');
+  commit(root, 'guard the admin route', {
+    'routes.js': lines(ROUTES[0], GUARD, ROUTES.slice(1)),
+  });
+  git(root, 'switch', '-q', 'main');
+  commit(root, 'guard the billing route', {
+    'routes.js': lines(ROUTES.slice(0, 4), GUARD, ROUTES.slice(4)),
+  });
+  const { status, report } = check(root, '--branch', 'feature');
+  assert.equal(status, 1, JSON.stringify(report, null, 2));
+  assert.equal(report.result, 'leads');
+  const entry = file(report, 'routes.js');
+  assert.equal(entry.kind, 'lines-differ');
+  assert.equal(entry.mergeWouldChange, true);
+  assert.deepEqual(entry.missingAddedLines, []);
+});
+
+test('a line that the base has elsewhere stays a lead when both sides changed the same place', () => {
+  const root = makeRepo({ 'routes.js': lines(ROUTES) });
+  git(root, 'switch', '-q', '-c', 'feature');
+  commit(root, 'guard the admin route', {
+    'routes.js': lines(ROUTES[0], GUARD, ROUTES.slice(1)),
+  });
+  git(root, 'switch', '-q', 'main');
+  commit(root, 'log the admin route and guard the billing route', {
+    'routes.js': lines(
+      ROUTES[0],
+      '  log(req);',
+      ROUTES.slice(1, 4),
+      GUARD,
+      ROUTES.slice(4),
+    ),
+  });
+  const { status, report } = check(root, '--branch', 'feature');
+  assert.equal(status, 1, JSON.stringify(report, null, 2));
+  const entry = file(report, 'routes.js');
+  assert.equal(entry.kind, 'lines-differ');
+  assert.match(entry.summary, /changed the same place/);
+});
+
+test('a squash-merged line stays accounted when the base later edits the line next to it', () => {
+  const root = makeRepo({ 'routes.js': lines(ROUTES) });
+  git(root, 'switch', '-q', '-c', 'feature');
+  commit(root, 'guard the admin route', {
+    'routes.js': lines(ROUTES[0], GUARD, ROUTES.slice(1)),
+  });
+  squashMerge(root);
+  git(root, 'switch', '-q', 'main');
+  commit(root, 'rename the admin page', {
+    'routes.js': lines(
+      ROUTES[0],
+      GUARD,
+      '  res.send(staffPage());',
+      ROUTES.slice(2),
+    ),
+  });
+  const { status, report } = check(root, '--branch', 'feature');
+  assert.equal(status, 0, JSON.stringify(report, null, 2));
+  assert.equal(file(report, 'routes.js').kind, 'lines-landed');
+});
+
+test('two different lines that are not UTF-8 never count as the same line', () => {
+  // Every byte of both Shift_JIS words decodes to the same replacement character.
+  const word = (...bytes) =>
+    Buffer.concat([
+      Buffer.from('title\n'),
+      Buffer.from(bytes),
+      Buffer.from('\n'),
+    ]);
+  const root = makeRepo({ 'ja.txt': 'title\n' });
+  git(root, 'switch', '-q', '-c', 'feature');
+  commit(root, 'add one word', { 'ja.txt': word(0x82, 0xa0, 0x82, 0xa2) });
+  git(root, 'switch', '-q', 'main');
+  commit(root, 'add another word', {
+    'ja.txt': word(0x82, 0xa8, 0x82, 0xa9),
+  });
+  const { status, report } = check(root, '--branch', 'feature');
+  assert.equal(status, 1, JSON.stringify(report, null, 2));
+  assert.equal(file(report, 'ja.txt').kind, 'lines-differ');
+});
+
+test('a file whose lines cannot be listed is a lead while the base has its old version', () => {
+  // The attribute makes git diff treat the file as text, but the NUL byte hides its lines from the
+  // blob diff, so the line check has nothing to report.
+  const root = makeRepo({
+    '.gitattributes': '*.strings diff\n',
+    'x.strings': 'a\0\n',
+  });
+  git(root, 'switch', '-q', '-c', 'feature');
+  commit(root, 'change the strings', { 'x.strings': 'b\0\n' });
+  const { status, report } = check(root, '--branch', 'feature');
+  assert.equal(status, 1);
+  const entry = file(report, 'x.strings');
+  assert.equal(entry.kind, 'lines-differ');
+  assert.equal(entry.baseUnchanged, true);
+  assert.deepEqual(entry.missingAddedLines, []);
+});
+
+test('a worktree whose folder is missing is a lead, and the report still prints', () => {
+  const root = makeRepo();
+  git(root, 'branch', 'feature');
+  const worktree = join(tempDir(), 'wt');
+  git(root, 'worktree', 'add', '-q', worktree, 'feature');
+  rmSync(worktree, { recursive: true, force: true });
+  const { status, report, stderr } = check(root, '--branch', 'feature');
+  assert.equal(status, 1, stderr);
+  assert.equal(report.local.worktrees.length, 1);
+  assert.equal(report.local.worktrees[0].missing, true);
+  assert.ok(report.otherLeads.some((lead) => /folder is missing/.test(lead)));
+  const text = spawnSync(process.execPath, [SCRIPT, '--branch', 'feature'], {
+    cwd: root,
+    encoding: 'utf8',
+  });
+  assert.match(text.stdout, /⚠️ Checked out in the worktree .*folder missing/);
+});
+
+test('a tag with the name of the branch is not audited in its place', () => {
+  const root = makeRepo();
+  git(root, 'switch', '-q', '-c', 'v1.0');
+  git(root, 'tag', 'v1.0');
+  const tip = commit(root, 'hotfix', { 'hotfix.txt': 'fix\n' });
+  for (const args of [['--branch', 'v1.0'], []]) {
+    const { status, report } = check(root, ...args);
+    assert.equal(status, 1);
+    assert.equal(report.branch.kind, 'local');
+    assert.equal(report.branch.name, 'v1.0');
+    assert.equal(report.branch.tip, tip);
+    assert.equal(report.ahead, 1);
+    assert.equal(report.local.currentBranch, true);
+    assert.deepEqual(report.local.containingBranches, []);
+  }
+});
+
+test('a long report reaches a slow reader of a pipe in full', () => {
+  const root = makeRepo();
+  git(root, 'switch', '-q', '-c', 'feature');
+  const added = Array.from({ length: 3000 }, (_, i) => `unique line ${i}`);
+  commit(root, 'add many lines', { 'a.txt': lines(added) });
+  // Outside the repository, so that the saved report does not make the worktree dirty.
+  const out = join(tempDir(), 'report.json');
+  const run = (tail) =>
+    spawnSync(
+      'sh',
+      [
+        '-c',
+        `"$1" "$2" --json --branch feature ${tail}`,
+        'sh',
+        process.execPath,
+        SCRIPT,
+        out,
+      ],
+      { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+    ).stdout;
+  const saved = run('> "$3"; cat "$3"');
+  assert.ok(saved.length > 2 * 64 * 1024);
+  const piped = run('| { sleep 1; cat; }');
+  assert.equal(piped.length, saved.length);
+  assert.ok(piped === saved, 'the piped report differs from the saved one');
 });
