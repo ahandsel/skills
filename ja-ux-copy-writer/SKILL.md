@@ -141,11 +141,14 @@ It never edits the file.
 node <skill-dir>/scripts/check-ja-copy.mjs <file> [--json] [--errors-only] [--format md|csv]
 ```
 
-* **Errors (❌):** an empty Japanese cell, placeholders that differ from the English (`{{name}}`, `{name}`, `%s`, `%d`, `%1$s`, and similar), HTML tags that differ, ICU plural or select blocks that differ, placeholders or tags inside an ICU option body that differ, a leading or trailing space (CSV only), half-width katakana, full-width ASCII letters or digits, and a row whose cell count does not match the header.
-* **Warnings (⚠️):** a different number of line breaks or literal `\n` sequences, Japanese identical to the English, `，．` mixed with `、。`, spacing between Japanese and alphanumerics that differs from most rows, and a Japanese column inside a Figma sync table.
+* **Errors (❌):** an empty Japanese cell, placeholders that differ from the English (`{{name}}`, `{name}`, `{date, date, long}`, `%s`, `%ld`, `%1$s`, `%(name)s`, and similar), HTML tags or numbered tags such as `<0>` that differ, ICU plural or select blocks that differ, placeholders, tags, or the number of `#` signs inside an ICU option body that differ, an ICU selector that the English does not have, a leading or trailing space (CSV only), half-width katakana, full-width ASCII letters or digits, and a row whose cell count does not match the header.
+* **Warnings (⚠️):** a different number of line breaks or literal `\n` sequences, Japanese identical to the English, `，．` mixed with `、。`, spacing between Japanese and alphanumerics that differs from most rows or within one cell, and a Japanese column inside a Figma sync table.
 * ICU blocks compare the argument name and type, such as `{count, plural}`, and the placeholders and tags inside each option body.
   Japanese often keeps only the `other` option, so each Japanese option is compared with the English option of the same selector, and the English `other` option always needs a Japanese `other` option with the same placeholders and tags.
-  A missing `{folder}` or `<a>` inside an option is an error.
+  A missing `{folder}`, `<a>`, or `#` inside an option is an error.
+  A translated or new selector, such as `所有者` for `owner`, is an error too.
+  An English option that the Japanese drops is not reported, so check by eye that a dropped `select` option loses no meaning.
+* An ICU argument such as `{date, date, long}` compares by its name and type, so the Japanese can use another style.
 * Exit codes: `0` with no findings, `1` with at least one finding (errors only with `--errors-only`), and `2` for a usage error, a missing or unreadable file, a malformed CSV, or a file with no table that has both an English and a Japanese column.
   For a pull-figma-csv sync CSV, the exit `2` message names the `-ja.csv` file to check instead.
 
