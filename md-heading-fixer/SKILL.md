@@ -28,6 +28,7 @@ This skill only touches headings (their level and bold emphasis).
 The script touches only heading lines (their `#` run, and bold emphasis in their text), so the diff stays minimal and reviewable:
 
 * **One H1.** The first heading in the body is pinned as the sole H1 (the title).
+  When the front matter has a `title`, that title counts as the H1, so every body heading is H2 or deeper (see [Front matter title](#front-matter-title)).
 * **No second top-level heading.** Every other heading is demoted to H2 or deeper, nested under the title.
 * **No skipped levels.** Each heading is exactly one level deeper than its nearest logical parent, so `MD001` jumps disappear.
 * **Forced H2 sections.** A heading listed in the H2 rule store is pinned directly under the title as H2 wherever it sits (see [H2 rule store](#h2-rule-store)).
@@ -36,7 +37,9 @@ The script touches only heading lines (their `#` run, and bold emphasis in their
 * **Setext to ATX.** A `text` line underlined by `===` or `---` is rewritten as an ATX heading first, then leveled.
 
 It never edits frontmatter, body content, lists, tables, or links, and the only heading-text change it makes is removing bold.
-A `---` under a link reference definition, or under a line that continues a list item, a blockquote, or a table, stays a thematic break.
+It also leaves every code block and HTML block as it is, such as a fence that starts on a list item line (`1. ```bash`), a comment, `<pre>`, `<style>`, and `<script setup>`.
+A `---` under a link reference definition, under a line that continues a list item, a blockquote, or a table, or under a `:::` container line, stays a thematic break.
+A byte order mark and the line endings of each line stay as they were.
 Bold removal keeps in-page anchor links (such as a table of contents) valid, because GitHub heading slugs ignore inline formatting (`## **Note**` and `## Note` slug to the same `note`).
 Spacing around headings (`MD022`) is left to `markdownlint --fix`.
 
@@ -46,6 +49,7 @@ Spacing around headings (`MD022`) is left to `markdownlint --fix`.
 The script walks the headings with a stack whose root is the title and is **never popped**, so everything stays nested under the title:
 
 1. The first heading becomes H1 and seeds the stack.
+   When the front matter has a `title`, that title seeds the stack instead.
 2. For each later heading, pop deeper-or-equal entries (but never the root), then set its level to `parent level + 1`.
 3. A heading whose text matches the H2 rule store is an exception: the stack is popped back to the root title and the heading is pinned as its direct child (H2), so its own subsections re-level beneath it.
 
@@ -58,6 +62,18 @@ Worked example on a spec imported from a GitHub issue, with the example rule sto
 | Table of contents                              | `##`     | `##`  |
 | Summary / Background / ... / References        | `#`      | `##`  |
 | 1. Search filters, 2. Sharing (under Proposal) | `##`     | `###` |
+
+
+## Front matter title
+
+By default, markdownlint treats a frontmatter `title` as the document's H1, so a body `#` on the same page counts as a second title and trips `MD025`.
+The script follows the same rule, and recognizes the same `title` lines:
+
+* A page with a `title` and body sections that start at `##` is already clean, and stays as it is.
+* A page with both a `title` and a body `#` gets that `#` demoted to `##`, and its subsections move one level deeper.
+  The report says that the front matter title counts as the H1.
+  Before you apply that change, tell the user, because the page now shows its title twice, or the repository may turn the rule off with an empty `front_matter_title` setting.
+  Ask whether to apply it, to delete the body `#` line, or to leave the page alone.
 
 
 ## H2 rule store
@@ -101,7 +117,8 @@ Exit codes:
 
 * `0` - all files already clean, or `--write` succeeded.
 * `1` - check mode found files that need fixing.
-* `2` - usage or config error (no files given, unreadable file, unreadable `--h2-config`).
+* `2` - usage or config error (no files given, a file that cannot be read or written, a file that is not UTF-8, unreadable `--h2-config`).
+  The other files are still checked or written.
 
 
 ## Workflow
@@ -127,13 +144,15 @@ Exit codes:
 * This skill only changes heading levels (the count of `#`s), strips bold emphasis from heading text, and converts setext headings to ATX.
   It does not otherwise rewrite heading text, reflow prose, or fix links, so it stays composable with other writing skills.
 * Do not add a `title:` field to a file's frontmatter to satisfy `MD025`.
-  By default, markdownlint treats a frontmatter `title` as the document's H1, so the first body `#` would count as a second title and reintroduce the error.
+  That title would count as the H1, so the first body `#` would become a second title and reintroduce the error (see [Front matter title](#front-matter-title)).
+* A file that is not UTF-8, such as Shift_JIS, is refused and left unchanged.
+  Convert it to UTF-8 first, with the user's agreement.
 * The leveler tops out at H6.
   Because levels are assigned gap-free from the original heading levels (themselves capped at six), normal input cannot produce a level deeper than H6, so the H6 clamp warning is a defensive guard that should not appear in practice.
   If you ever do see one, treat it as a sign the input or the leveling rule changed and take a manual look.
 * The setext converter handles the common single-line case.
   A multi-line setext heading (several text lines above the underline) is left untouched; convert it by hand if you hit one.
-* A link reference definition, or a line that continues a list item, a blockquote, or a table, is never turned into a setext heading.
+* A link reference definition, a line that contains a `|`, or a line that continues a list item or a blockquote, is never turned into a setext heading.
   The `---` under it is a thematic break, as Markdown renders it.
 
 
@@ -142,7 +161,7 @@ Exit codes:
 
 ### scripts/fix-heading-hierarchy.mjs
 
-Reads each Markdown file, skips YAML frontmatter, fenced code blocks, and HTML comment blocks, converts single-line setext headings to ATX, then re-levels the ATX headings with the never-popped-root stack described above, pinning rule-store headings to H2 and stripping bold from heading text along the way.
+Reads each Markdown file, skips YAML frontmatter, code blocks, and HTML blocks, converts single-line setext headings to ATX, then re-levels the ATX headings with the never-popped-root stack described above, pinning rule-store headings to H2 and stripping bold from heading text along the way.
 In check mode it only reports; with `--write` it rewrites the heading lines in place.
 It is idempotent: running it on an already-clean file makes no changes.
 

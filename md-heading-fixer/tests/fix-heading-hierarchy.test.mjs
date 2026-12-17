@@ -3,20 +3,32 @@
 // * Purpose: Tests for fix-heading-hierarchy.mjs: basic leveling (one H1, no
 //   skipped levels), check mode against --write, idempotence, the H2 rule store
 //   with the bundled example, HTML comment blocks, inline code spans, indented
-//   code above `---`, report line numbers after a setext conversion, and
-//   definitions and list continuation lines above `---`.
+//   code above `---`, report line numbers after a setext conversion,
+//   definitions and list continuation lines above `---`, fences on list item
+//   lines, HTML blocks, front matter (with and without a title), input that is
+//   not UTF-8, byte order marks, mixed line endings, write errors, and large
+//   piped output.
 // Usage:
 //   node --test '<skill-dir>/tests/*.test.mjs'
 // Output:
 // * node:test results; each test creates and removes its own temporary folder.
 // Version history:
+// * v1.2 - 2026-12-17 - Add tests for the v1.5 script changes, and for front
+//   matter, fenced code, CRLF, multi-line setext headings, and table rows, which
+//   no test covered.
 // * v1.1 - 2026-12-08 - Add tests for a link reference definition and list,
 //   blockquote, and lazy continuation lines above `---`.
 // * v1.0 - 2026-12-08 - Initial release.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -296,4 +308,232 @@ test('a paragraph after a definition or a heading still converts as setext', () 
     fixed,
     md('# T', '', '[docs]: https://example.com/docs', '## Section', ''),
   );
+});
+
+test('a code fence on a list item line is code, and the text after it is not', () => {
+  for (const block of [
+    ['1. ```bash', '   # install deps', '   npm i', '   ```'],
+    ['- ```js', '  # note', '  ```'],
+    ['* Step', '  1. ~~~sh', '     # nested', '     ~~~'],
+    ['- - ```', '    # two markers', '    ```'],
+    ['1. ````md', '   ```', '   # in a longer fence', '   ```', '   `````'],
+    ['1. ~~~', '   # tilde', '   ```', '   # still code', '   ~~~'],
+  ]) {
+    const fixed = fix(md('# Install', '', ...block, '', '# Configure'));
+    assert.equal(fixed, md('# Install', '', ...block, '', '## Configure'));
+  }
+});
+
+test('a fence in a list item ends with the item', () => {
+  const fixed = fix(md('# T', '', '1. ```sh', '   # code', '', '# Next'));
+  assert.equal(fixed, md('# T', '', '1. ```sh', '   # code', '', '## Next'));
+});
+
+test('a # in fenced code is not a heading', () => {
+  const input = md(
+    '# Title',
+    '',
+    '````md',
+    '````js',
+    '# Sample',
+    '```',
+    '# Still code',
+    '~~~~',
+    '# Still code',
+    '````',
+    '',
+    '## Section',
+    '',
+    '```js``` is a code span.',
+    '',
+    '### Detail',
+  );
+  assert.equal(fix(input), input);
+  assert.equal(
+    fix(md('# T', '', '```js``` is a code span.', '', '# S')),
+    md('# T', '', '```js``` is a code span.', '', '## S'),
+  );
+});
+
+test('an underline in a quote or a list item, or below a footnote, stays', () => {
+  const input = md(
+    '# T',
+    '',
+    '> Quoted',
+    '> ---',
+    '',
+    '- Item',
+    '  ---',
+    '',
+    '[^1]: See the note',
+    '---',
+  );
+  assert.equal(fix(input), input);
+});
+
+test('HTML blocks are left alone', () => {
+  const input = md(
+    '# Title',
+    '',
+    '<pre>',
+    '# comment',
+    '',
+    '# comment after a blank line',
+    '</pre>',
+    '',
+    '<style>',
+    '# x',
+    '</style>',
+    '',
+    '<script setup>',
+    '# x',
+    '</script>',
+    '',
+    '<textarea>',
+    '# x',
+    '</textarea>',
+    '',
+    '<details>',
+    '<summary>More</summary>',
+    '',
+    '## Inside',
+    '',
+    '</details>',
+    '---',
+    '',
+    '::: tip',
+    '',
+    'Text.',
+    '',
+    ':::',
+    '---',
+    '',
+    '## Section',
+  );
+  assert.equal(fix(input), input);
+});
+
+test('front matter is never read as headings', () => {
+  const fixed = fix(
+    md('---', '# A YAML comment', 'layout: doc', '---', '', '# T', '', '# S'),
+  );
+  assert.equal(
+    fixed,
+    md('---', '# A YAML comment', 'layout: doc', '---', '', '# T', '', '## S'),
+  );
+});
+
+test('a front matter title counts as the H1', () => {
+  const page = (...body) => md('---', 'title: My page', '---', '', ...body);
+  const clean = page('Intro.', '', '## Install', '', '### Linux', '', '## Use');
+  assert.equal(fix(clean), clean);
+
+  const file = fixture(page('# My page', '', '## Install', '', '### Linux'));
+  const check = run(file);
+  assert.equal(check.status, 1);
+  assert.match(check.stdout, /front matter title counts as the H1/);
+  assert.equal(
+    fix(page('# My page', '', '## Install', '', '### Linux')),
+    page('## My page', '', '### Install', '', '#### Linux'),
+  );
+  assert.equal(
+    fix(page('### Summary'), '--h2-config', EXAMPLE_STORE),
+    page('## Summary'),
+  );
+});
+
+test('a file that is not UTF-8 is refused and stays byte-identical', () => {
+  const bytes = Buffer.concat([
+    Buffer.from('# T\n\n# '),
+    Buffer.from([0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea]), // Shift_JIS
+    Buffer.from('\n'),
+  ]);
+  const file = fixture(bytes);
+  const result = run('--write', file);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /not valid UTF-8/);
+  assert.deepEqual(readFileSync(file), bytes);
+});
+
+test('a byte order mark is kept and does not hide the title', () => {
+  const clean = '\uFEFF# Title\n\n## Section\n\n### Sub\n';
+  assert.equal(fix(clean), clean);
+  assert.equal(
+    fix('\uFEFF---\n# YAML\nlayout: doc\n---\n\n# T\n\n# S\n'),
+    '\uFEFF---\n# YAML\nlayout: doc\n---\n\n# T\n\n## S\n',
+  );
+});
+
+test('CRLF and mixed line endings are kept, and every heading is found', () => {
+  assert.equal(fix('# T\r\n\r\n# S\r\n'), '# T\r\n\r\n## S\r\n');
+  assert.equal(
+    fix('# T\n\nSome **bold** text.\r\n\n# S\n\nSub\r\n---\n\n#### D'),
+    '# T\n\nSome **bold** text.\r\n\n## S\n\n### Sub\n\n#### D',
+  );
+});
+
+test('a multi-line setext heading, a table row, and *** stay as they are', () => {
+  const input = md(
+    '# T',
+    '',
+    'First line',
+    'second line',
+    '---',
+    '',
+    '| a |',
+    '---',
+    '',
+    '***',
+    '---',
+  );
+  assert.equal(fix(input), input);
+});
+
+test('underscores inside a word are not bold', () => {
+  const input = md('# T', '', '## Call foo__bar__baz');
+  assert.equal(fix(input), input);
+});
+
+// Root can write to a read-only file, so the check needs another user.
+const isRoot = process.getuid?.() === 0;
+
+test(
+  'a file that cannot be written exits 2, and the other files are written',
+  { skip: isRoot },
+  () => {
+    const locked = fixture(md('# T', '', '# S'));
+    const other = fixture(md('# T', '', '# S'));
+    chmodSync(locked, 0o444);
+    const result = run('--write', locked, other);
+    chmodSync(locked, 0o644);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /cannot write the file/);
+    assert.doesNotMatch(result.stderr, /\n\s+at /);
+    assert.match(result.stdout, /❌ 1 file\(s\) could not be written\./);
+    assert.equal(readFileSync(locked, 'utf8'), md('# T', '', '# S'));
+    assert.equal(readFileSync(other, 'utf8'), md('# T', '', '## S'));
+  },
+);
+
+test('a slow pipe gets the whole report', () => {
+  const headings = Array.from({ length: 3000 }, (_, i) => `# Heading ${i}`);
+  const file = fixture(md(...headings));
+  for (const args of [['--json'], []]) {
+    const full = run(...args, file);
+    assert.equal(full.status, 1);
+    const piped = spawnSync(
+      'sh',
+      [
+        '-c',
+        '"$0" "$@" | (sleep 1; cat)',
+        process.execPath,
+        SCRIPT,
+        ...args,
+        file,
+      ],
+      { encoding: 'utf8', maxBuffer: 2 ** 26 },
+    );
+    assert.ok(full.stdout.length > 2 ** 16);
+    assert.equal(piped.stdout.length, full.stdout.length);
+  }
 });
