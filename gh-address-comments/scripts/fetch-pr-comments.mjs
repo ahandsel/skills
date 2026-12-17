@@ -7,7 +7,7 @@
 // * Uses `gh api graphql`, because the inline threads carry the grouping and the `isResolved` and `isOutdated` state that the REST endpoints do not expose. That resolution state is what separates a comment still worth addressing from one already closed out.
 // * String variables (owner, repository, thread id, and cursors) go through `-f`, which sends them as strings, and only the integer pull request number goes through `-F`, because `-F` turns a value such as `2048` into a number that GraphQL rejects for a `String` variable.
 // * The owner and repository come from the pull request url, which names the base repository, never from the head repository, which on a fork pull request is the fork. The head repository owner is reported as `head_owner` only, so the reader can tell a fork pull request apart.
-// * Requires the GitHub CLI installed and authenticated, and the current branch to have an associated pull request.
+// * Requires the GitHub CLI installed and authenticated, and the current branch to have an open pull request. `gh pr view` also returns a merged or closed one, so the script stops unless the state is `OPEN`.
 // * Adapted from the gh-address-comments skill in openai/skills (Apache License 2.0); LICENSE.txt in the skill folder holds the license.
 //
 // Usage:
@@ -18,9 +18,11 @@
 // Output:
 // * A JSON object on stdout with `pull_request`, `conversation_comments`, `reviews`, and `review_threads` keys, indented two spaces.
 // * Progress and warning lines go to stderr, so redirecting stdout yields clean JSON.
-// * Exits 0 on success, 1 when the fetch fails (not authenticated, no pull request for the branch, GraphQL error), and 2 on an unknown option.
+// * The summary line counts the unresolved threads, the outdated ones among them, and the resolved threads, so a skipped thread is visible.
+// * Exits 0 on success, 1 when the fetch fails (not authenticated, no open pull request for the branch, GraphQL error), and 2 on an unknown option.
 //
 // Version history:
+// * v1.7 - 2026-12-17 - Exit 1 when the pull request of the branch is merged or closed, instead of returning its comments as if it were open. Count the outdated and the resolved threads in the summary line.
 // * v1.6 - 2026-12-08 - Request `headRepositoryOwner` with the pull request and report it as `pull_request.head_owner` (null when the fork was deleted), so a fork pull request is visible in the output and the tests can model one. The GraphQL calls still read the base repository from the url.
 // * v1.5 - 2026-12-08 - Pass the owner, repository, thread id, and cursors with `-f` instead of `-F`, so a numeric repository name such as `2048` stays a string and no longer fails with `Could not coerce value 2048 to String`.
 // * v1.4 - 2026-12-07 - Generalized for use as a standalone skill: usage lines name <skill-dir> instead of a repository path, and the notes credit the upstream skill.
@@ -134,11 +136,11 @@ Emits a JSON object on stdout with these keys:
   reviews                Review submissions, with state and body.
   review_threads         Inline threads, each with isResolved, isOutdated, path, line, resolvedBy, and its comments.
 
-Requires the GitHub CLI, authenticated with 'gh auth login', and a pull request associated with the current branch.
+Requires the GitHub CLI, authenticated with 'gh auth login', and an open pull request for the current branch.
 
 Exit codes:
   0  The JSON was written.
-  1  The fetch failed: not authenticated, no pull request, or a GraphQL error.
+  1  The fetch failed: not authenticated, no open pull request, or a GraphQL error.
   2  An unknown option was given.
 `;
 
@@ -328,6 +330,13 @@ function fetchAll(ref) {
     }
 
     if (prMeta === null) {
+      // `gh pr view` falls back to a merged or closed pull request of the branch.
+      if (pr.state !== 'OPEN') {
+        fail(
+          1,
+          `Pull request ${ref.owner}/${ref.repo}#${ref.number} of the current branch is ${pr.state}, not open.`,
+        );
+      }
       prMeta = {
         number: pr.number,
         url: pr.url,
@@ -394,9 +403,11 @@ function main() {
 
   const unresolved = result.review_threads.filter(
     (thread) => !thread.isResolved,
-  ).length;
+  );
+  const outdated = unresolved.filter((thread) => thread.isOutdated).length;
+  const resolved = result.review_threads.length - unresolved.length;
   console.error(
-    `✅ ${ref.owner}/${ref.repo}#${ref.number}: ${result.conversation_comments.length} conversation comment(s), ${result.reviews.length} review(s), ${result.review_threads.length} inline thread(s) (${unresolved} unresolved).`,
+    `✅ ${ref.owner}/${ref.repo}#${ref.number}: ${result.conversation_comments.length} conversation comment(s), ${result.reviews.length} review(s), ${result.review_threads.length} inline thread(s) (${unresolved.length} unresolved), ${outdated} of the unresolved outdated, ${resolved} resolved.`,
   );
 }
 
