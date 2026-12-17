@@ -24,7 +24,10 @@
 // * Discovery keeps tracked files under any `scripts/` folder; `--exclude` skips vendored paths.
 //   It reads `git ls-files -z`, so names with non-ASCII characters are audited too.
 // * A tracked script that is deleted in the working tree is skipped with a ⚠️ warning.
-//   Any other file that cannot be read is a configuration error (exit 2).
+//   Any other file that cannot be read is a configuration error (exit 2), and so is a path that you
+//   pass but that is not a file.
+// * A relative path that you pass is read from the current folder first. When no file is there, it is
+//   read from the repository root, with a ⚠️ note that names the file.
 //
 // Usage:
 //   node <skill-dir>/scripts/audit-helper-scripts.mjs
@@ -38,12 +41,15 @@
 //   machine-readable array of findings.
 // * Final status line: `result:ok`, `result:findings`, or via exit code on configuration error.
 // * Exit codes: 0 = all scripts pass, 1 = at least one warning or failure, 2 = configuration error
-//   (including an unreadable file).
+//   (including an unreadable file, or a path that is not a file).
 //
 // Version history:
+// * v1.7 - 2026-12-17 - Read a relative path from the current folder before the repository root, and
+//   exit 2 when a path that you pass is not a file. Read the language from a shebang only, not from
+//   any first line. Accept a file list over 1 MB, and print the whole report through a pipe.
 // * v1.6 - 2026-12-08 - Warn instead of failing when the version history has a version, a date,
 //   and a summary in another layout, such as `v1.5, 2026-09-07; summary`.
-// * v1.5 - 2026-12-08 -Anchor the checks, so a script that only names the rules in a comment fails.
+// * v1.5 - 2026-12-08 - Anchor the checks, so a script that only names the rules in a comment fails.
 //   Require comment-anchored notes headers in the top notes block and a dated version entry,
 //   require `--help` in an argument comparison or a `parseArgs` option, and match only ✅, ⚠️,
 //   and ❌ in code, so a lone variation selector (U+FE0F) or an emoji in a comment never passes.
@@ -61,6 +67,9 @@ import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 
 // Raised when input is invalid; surfaces as exit code 2.
 class ConfigError extends Error {}
+
+// Node.js stops a child process at 1 MB of output by default, which a large file list exceeds.
+const MAX_GIT_OUTPUT = 256 * 1024 * 1024;
 
 // Extensions we treat as helper scripts.
 const SCRIPT_EXTS = new Set([
@@ -127,7 +136,8 @@ function printUsage() {
       '  -h, --help         Show this help and exit.',
       '',
       'Arguments:',
-      '  files...           Specific script paths to audit. When omitted, all',
+      '  files...           Specific script paths to audit, read from the current folder',
+      '                     first, then from the repository root. When omitted, all',
       '                     tracked scripts under any scripts/ folder are',
       '                     discovered automatically.',
       '',
@@ -143,7 +153,8 @@ function printUsage() {
       'Exit codes:',
       '  0  all audited scripts pass',
       '  1  at least one warning or failure',
-      '  2  configuration error (including an unreadable file)',
+      '  2  configuration error (including an unreadable file, or a path that is',
+      '     not a file)',
       '',
       'A tracked script that is deleted in the working tree is skipped with a warning.',
     ].join('\n'),
@@ -222,9 +233,13 @@ function discoverTrackedScripts(repoRoot, excludes = []) {
   const result = spawnSync('git', ['ls-files', '-z'], {
     cwd: repoRoot,
     encoding: 'utf8',
+    maxBuffer: MAX_GIT_OUTPUT,
   });
   if (result.status !== 0) {
-    throw new ConfigError('git ls-files failed; pass explicit files instead');
+    const reason = result.error?.message ?? result.stderr.trim();
+    throw new ConfigError(
+      `git ls-files failed (${reason}); pass explicit files instead`,
+    );
   }
   return (
     result.stdout
@@ -266,7 +281,9 @@ function isScriptFile(absPath) {
 //   fail -> Python (the policy bans it)
 function checkLanguage(absPath, firstLine) {
   const ext = extname(absPath);
-  if (ext === '.py' || /python/.test(firstLine)) {
+  // Only a shebang names the interpreter; a comment on the first line can mention any language.
+  const shebang = firstLine.startsWith('#!') ? firstLine : '';
+  if (ext === '.py' || /python/.test(shebang)) {
     return {
       status: 'fail',
       note: 'Python is banned by policy; rewrite as a Node.js .mjs module or zsh.',
@@ -281,10 +298,10 @@ function checkLanguage(absPath, firstLine) {
       note: 'Prefer Node.js ES modules (.mjs) over .js/.cjs.',
     };
   }
-  if (ext === '.zsh' || /zsh/.test(firstLine)) {
+  if (ext === '.zsh' || /zsh/.test(shebang)) {
     return { status: 'ok', note: 'zsh script.' };
   }
-  if (ext === '.bash' || /bash/.test(firstLine)) {
+  if (ext === '.bash' || /bash/.test(shebang)) {
     return {
       status: 'warn',
       note: 'Project default is zsh; consider zsh unless bash is required.',
@@ -454,6 +471,24 @@ function auditFile(absPath, repoRoot) {
   return { path: rel, verdict, checks };
 }
 
+const isFile = (path) =>
+  statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
+
+// Resolve a path from the command line: from the current folder, as a shell does, and only then
+// from the repository root. A path that is not a file stops the run, so a typo never passes.
+function resolveInputFile(file, repoRoot) {
+  const fromHere = resolve(file);
+  if (isFile(fromHere)) return fromHere;
+  const fromRoot = resolve(repoRoot, file);
+  if (isFile(fromRoot)) {
+    console.error(
+      `⚠️  Not in the current folder, so reading it from the repository root: ${fromRoot}`,
+    );
+    return fromRoot;
+  }
+  throw new ConfigError(`not a file: ${fromHere}`);
+}
+
 const VERDICT_EMOJI = { ok: '✅', warn: '⚠️', fail: '❌' };
 const CHECK_LABELS = {
   language: 'Language',
@@ -482,14 +517,7 @@ function main() {
     repoRoot = findRepoRoot(args.repoRoot);
     if (args.files.length > 0) {
       files = args.files
-        .map((f) => (isAbsolute(f) ? f : resolve(repoRoot, f)))
-        .filter((abs) => {
-          if (!existsSync(abs) || !statSync(abs).isFile()) {
-            console.error(`⚠️  Skipping (not a file): ${abs}`);
-            return false;
-          }
-          return true;
-        })
+        .map((f) => resolveInputFile(f, repoRoot))
         .filter((abs) => {
           if (!isScriptFile(abs)) {
             console.error(`⚠️  Skipping (not a recognized script): ${abs}`);
@@ -543,12 +571,10 @@ function main() {
     );
   }
 
-  if (counts.warn === 0 && counts.fail === 0) {
-    if (!args.json) console.log('result:ok');
-    process.exit(0);
-  }
-  if (!args.json) console.log('result:findings');
-  process.exit(1);
+  // Set the exit code and return: process.exit() can cut off a large report in a pipe.
+  const passed = counts.warn === 0 && counts.fail === 0;
+  if (!args.json) console.log(passed ? 'result:ok' : 'result:findings');
+  process.exitCode = passed ? 0 : 1;
 }
 
 main();
