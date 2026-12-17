@@ -1,12 +1,14 @@
 // inspect-skill-changes.test.mjs notes
 // General notes:
 // * Purpose: Real-git fixture tests for inspect-skill-changes.mjs: change discovery in the
-//   working tree, commit, and range modes, library folder detection, each check, and exit codes.
+//   working tree, commit, and range modes, refs that are not checked out, library folder detection,
+//   frontmatter forms, each check, a large report, and exit codes.
 // Usage:
 //   node --test '<skill-dir>/tests/*.test.mjs'
 // Output:
 // * node:test results; each test creates and removes its own temporary git repository.
 // Version history:
+// * v1.3 - 2026-12-17 - Add tests for a branch that is not checked out, frontmatter comments and wrapped values, the description limit in code points, a malformed percent escape, a subfolder as --repo-root, a renamed skill, longer names that hold a deleted name, a doc that names few skills, and a large report in a pipe.
 // * v1.2 - 2026-12-08 - Add tests for a bare package import without a skill package.json (but not
 //   a call in a string or comment), a missing tests/ folder as a warning, and links in templates/
 //   that are not checked.
@@ -438,4 +440,213 @@ test('links in a templates/ folder are not checked, and the skip is reported', (
       'paths: 2 Markdown file(s) under templates/ not checked, because their links resolve only after they are copied',
     ),
   );
+});
+
+test('a range or commit that is not checked out exits 2 and names the ref', () => {
+  const root = makeLibrary();
+  gitIn(root, ['switch', '-q', '-c', 'feat']);
+  writeFiles(root, { 'delta/SKILL.md': '# No frontmatter\n' });
+  commitAll(root, 'add a broken skill');
+  gitIn(root, ['switch', '-q', 'main']);
+  for (const args of [
+    ['--range', 'main..feat'],
+    ['--range', 'main...feat'],
+    ['--range', '..feat'],
+    ['--range', 'feat^!'],
+    ['--commit', 'feat'],
+  ]) {
+    const { status, report, stderr } = inspect(root, ...args);
+    assert.equal(status, 2, args.join(' '));
+    assert.equal(report, null);
+    assert.match(
+      stderr,
+      /❌ feat is not checked out, .*; check out feat first/,
+    );
+  }
+
+  // Every form works once the branch is checked out.
+  gitIn(root, ['switch', '-q', 'feat']);
+  for (const args of [
+    ['--range', 'main..feat'],
+    ['--range', 'main..'],
+    ['--range', 'main'],
+    ['--range', 'feat^!'],
+    ['--commit', 'feat'],
+  ]) {
+    const { status, report } = inspect(root, ...args);
+    assert.equal(status, 1, args.join(' '));
+    assert.ok(
+      findings(report, 'delta', 'fail').some((f) =>
+        f.startsWith('frontmatter:'),
+      ),
+    );
+  }
+});
+
+test('valid frontmatter with comments, wrapped text, and a BOM is read in full', () => {
+  const half = GOOD_DESCRIPTION.indexOf(' Use when');
+  const [start, rest] = [
+    GOOD_DESCRIPTION.slice(0, half),
+    GOOD_DESCRIPTION.slice(half + 1),
+  ];
+  const forms = {
+    'a comment after the name': `---\nname: alpha # the folder name\ndescription: ${GOOD_DESCRIPTION}\n---\n`,
+    'a wrapped plain value': `---\nname: alpha\ndescription: ${start}\n  ${rest}\n---\n`,
+    'a plain value on the next line': `---\nname: alpha\ndescription:\n  ${start}\n  ${rest}\n---\n`,
+    'a wrapped quoted value': `---\nname: "alpha" # quoted\ndescription: "${start}\n  ${rest}" # end\n---\n`,
+    'a block value with a comment': `---\nname: 'alpha'\ndescription: >- # folded\n  ${start}\n  ${rest}\n---\n`,
+    'a BOM and spaces after the fence': `\uFEFF--- \nname: alpha\ndescription: ${GOOD_DESCRIPTION}\n---\t\n`,
+  };
+  for (const [label, frontmatter] of Object.entries(forms)) {
+    const root = makeLibrary();
+    writeFiles(root, { 'alpha/SKILL.md': `${frontmatter}\n# Alpha\n` });
+    const { status, report } = inspect(root);
+    assert.deepEqual(findings(report, 'alpha', 'fail'), [], label);
+    assert.deepEqual(findings(report, 'alpha', 'warn'), [], label);
+    assert.equal(status, 0, label);
+  }
+  // Text after `>` is not valid YAML, and it must not stop the run.
+  const odd = makeLibrary();
+  writeFiles(odd, {
+    'alpha/SKILL.md': skillMd('alpha', {
+      description: `> ${GOOD_DESCRIPTION}`,
+    }),
+  });
+  assert.equal(inspect(odd).stderr, '');
+  // A `#` without a space before it is text, so this name does not match the folder.
+  const root = makeLibrary();
+  writeFiles(root, { 'alpha/SKILL.md': skillMd('alpha#1') });
+  assert.equal(inspect(root).status, 1);
+});
+
+test('the description limit counts code points, and one more than the limit fails', () => {
+  const fill = (char, total) =>
+    GOOD_DESCRIPTION + char.repeat(total - GOOD_DESCRIPTION.length);
+  for (const [char, total, fails] of [
+    ['x', 1024, false],
+    ['x', 1025, true],
+    ['😀', 1024, false],
+    ['😀', 1025, true],
+  ]) {
+    const root = makeLibrary();
+    writeFiles(root, {
+      'alpha/SKILL.md': skillMd('alpha', { description: fill(char, total) }),
+    });
+    const { report } = inspect(root);
+    assert.deepEqual(
+      findings(report, 'alpha', 'fail'),
+      fails
+        ? [`description: description is ${total} characters (max 1024)`]
+        : [],
+      `${char} ${total}`,
+    );
+  }
+});
+
+test('a link with a malformed percent escape is checked, not a crash', () => {
+  const root = makeLibrary();
+  writeFiles(root, {
+    'alpha/100%.md': '# Full\n',
+    'alpha/two words.md': '# Two\n',
+    'alpha/SKILL.md': skillMd('alpha', {
+      body: '\n[a](100%.md) [b](two%20words.md) [c](50%.md)\n',
+    }),
+  });
+  const { status, report, stderr } = inspect(root);
+  assert.equal(stderr, '');
+  assert.equal(status, 1);
+  const failures = findings(report, 'alpha', 'fail');
+  assert.equal(failures.length, 1, failures.join('\n'));
+  assert.match(failures[0], /missing path: 50%\.md/);
+});
+
+test('a subfolder of the checkout as --repo-root finds its changes in every mode', () => {
+  const root = makeLibrary({
+    'pack/one/SKILL.md': skillMd('one'),
+    'pack/two/SKILL.md': skillMd('two'),
+  });
+  const broken = skillMd('one', { body: '\n[gone](gone.md)\n' });
+  writeFiles(root, { 'pack/one/SKILL.md': broken });
+  const pack = join(root, 'pack');
+  const failsOnOne = (...args) => {
+    const { status, report } = inspect(root, '--repo-root', pack, ...args);
+    assert.deepEqual(
+      report.skills.map((s) => s.name),
+      ['one'],
+      args.join(' '),
+    );
+    assert.equal(status, 1);
+  };
+  failsOnOne();
+  commitAll(root, 'break one');
+  failsOnOne('--commit', 'HEAD');
+  failsOnOne('--range', 'HEAD~1..HEAD');
+});
+
+test('a renamed skill is reported as one deleted and one added skill', () => {
+  const root = makeLibrary();
+  gitIn(root, ['mv', 'beta', 'delta']);
+  writeFiles(root, { 'delta/SKILL.md': skillMd('delta') });
+  commitAll(root, 'rename beta');
+  const { status, report } = inspect(root, '--commit', 'HEAD');
+  assert.equal(status, 1);
+  assert.deepEqual(
+    report.skills.map((s) => `${s.name}:${s.state}`),
+    ['beta:deleted', 'delta:added'],
+  );
+  assert.ok(
+    findings(report, 'beta', 'warn').some((f) =>
+      f.startsWith('stale-reference: README.md:4'),
+    ),
+  );
+});
+
+test('a longer name that holds the name of a deleted skill is not a stale reference', () => {
+  const root = makeLibrary({
+    'notes.md': 'See gamma-tools, my-gamma, and gammas.\n',
+  });
+  writeFiles(root, {
+    'README.md': '# Skills\n\n* [alpha](alpha/)\n* [beta](beta/)\n',
+    'gamma/SKILL.md': null,
+  });
+  commitAll(root, 'delete gamma');
+  const { status, report } = inspect(root, '--commit', 'HEAD');
+  assert.equal(status, 0, JSON.stringify(report, null, 2));
+  assert.deepEqual(findings(report, 'gamma', 'ok'), [
+    'stale-reference: no tracked file mentions the deleted skill',
+  ]);
+});
+
+test('a doc that names fewer than half of the other skills is not an index', () => {
+  const names = ['delta', 'epsilon', 'zeta', 'eta'];
+  const root = makeLibrary({
+    ...Object.fromEntries(names.map((n) => [`${n}/SKILL.md`, skillMd(n)])),
+    'README.md': [...names, 'alpha', 'beta', 'gamma'].join('\n'),
+    'RULES.md': 'Run alpha before beta.\n',
+  });
+  writeFiles(root, {
+    'README.md': [...names, 'alpha', 'beta', 'gamma', 'theta'].join('\n'),
+    'theta/SKILL.md': skillMd('theta'),
+  });
+  const { status, report } = inspect(root);
+  assert.equal(status, 0, JSON.stringify(report, null, 2));
+  assert.deepEqual(
+    findings(report, 'theta').filter((f) => f.startsWith('index:')),
+    ['index: README.md lists the skill'],
+  );
+});
+
+test('a large report reaches a slow reader in full', () => {
+  const root = makeLibrary();
+  const links = Array.from({ length: 3000 }, (_, i) => `[x](gone-${i}.md)`);
+  writeFiles(root, {
+    'alpha/SKILL.md': skillMd('alpha', { body: `\n${links.join('\n')}\n` }),
+  });
+  const result = spawnSync(
+    'sh',
+    ['-c', '"$@" | { sleep 1; cat; }', 'sh', process.execPath, INSPECTOR],
+    { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  );
+  assert.ok(result.stdout.length > 100000);
+  assert.ok(result.stdout.endsWith('result:findings\n'));
 });
