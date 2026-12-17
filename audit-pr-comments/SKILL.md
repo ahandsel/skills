@@ -39,6 +39,7 @@ Your job is to evaluate whether each comment is accurate, useful, complete, well
   Your primary task is to audit the quality and reliability of the comments themselves.
 * When the file references code, you may read the cited files in the repository to verify a claim.
   Do not invent missing code context.
+  When the comments are about a pull request whose branch is not checked out, read each cited file at the head of that pull request, for example with `git show <head-sha>:<path>`, because the working tree holds other code.
   If the file does not provide enough evidence to verify a claim and the code is not available, say so directly in the annotation.
 
 
@@ -157,10 +158,12 @@ Either one rewrites the quoted reviewer text, such as curly quotes, dashes, and 
 For markdownlint-cli2, run this from the repository root, so the root config applies, and pass the file on standard input, so there is no file for the linter to write back to:
 
 ```bash
-npx markdownlint-cli2 - < <file>
+npx markdownlint-cli2 --no-globs - < <file>
 ```
 
-* It reports every issue as `stdin:<line>` and leaves the file byte for byte as it was, even under `"fix": true`.
+* It reports every issue as `stdin:<line>`, and leaves the review file and every other file as they were, even under `"fix": true`.
+* Never leave out `--no-globs`.
+  Without it, markdownlint-cli2 also lints every file that the `globs` setting of the root config matches, and `"fix": true` then rewrites those files, the review file included.
 * It resolves relative links from the repository root rather than from the file's folder, so confirm each `relative-links` report against the file's own folder before you act on it.
 * `--format` also leaves the file alone, but it prints only the fixed text and drops the issues it cannot fix, so it is not a check.
 * For another linter, use a mode that reports without writing, or skip the lint and tell the user.
