@@ -6,6 +6,9 @@
 //   values.
 // * Covers diverged local and remote copies (both extracted), a remote copy that is ahead, the
 //   "Local only" label, --stale-days, and a squash merge of several commits.
+// * Covers the complete copy: merge edits, binary files, and bytes that are not UTF-8 come back
+//   through the restore command in summary.md. Also covers a patch over 1 MB, a branch of which
+//   only one commit is on the base, and a bare commit hash, which a bundle cannot hold.
 // * Every git command, including the script's own, runs with the global and system Git config
 //   turned off, so the user's settings cannot change the results.
 // Usage:
@@ -13,6 +16,8 @@
 // Output:
 // * node:test results; each test creates and removes its own temporary git repositories.
 // Version history:
+// * v1.2 - 2026-12-17 - Add tests for the bundle and its restore command, a patch over 1 MB, merge
+//   edits, partial duplicates, and a bare commit hash.
 // * v1.1 - 2026-12-08 - Add tests for diverged and ahead copies, the "Local only" label,
 //   --stale-days, and a squash merge of several commits.
 // * v1.0 - 2026-12-08 - Initial release.
@@ -349,4 +354,144 @@ test('--help prints usage and exits 0', () => {
   });
   assert.equal(result.status, 0);
   assert.match(result.stdout, /^Usage: node extract-branch-notes\.mjs/);
+});
+
+// The commands in the "Restore" section of summary.md, run as a reader would paste them.
+function restore(root, summary) {
+  const block = summary.match(/## Restore\n[\s\S]*?```bash\n([\s\S]*?)```/);
+  assert.ok(block, summary);
+  const result = spawnSync('sh', ['-e', '-c', block[1]], {
+    cwd: root,
+    encoding: 'utf8',
+    env: ENV,
+  });
+  assert.equal(result.status, 0, result.stderr);
+}
+
+test('merge edits, binary files, and bytes that are not UTF-8 can all be restored', () => {
+  const { root, notes } = makeRepo();
+  const image = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x0a, 0x00]);
+  const shiftJis = Buffer.from([0x82, 0xe8, 0x82, 0xf1, 0x82, 0xb2, 0x0a]);
+  git(root, 'switch', '-q', '-c', "it's/work");
+  commit(root, 'plain work');
+  git(root, 'switch', '-q', 'main');
+  commit(root, 'main work');
+  git(root, 'switch', '-q', "it's/work");
+  git(root, 'merge', '-q', '--no-ff', '--no-commit', 'main');
+  writeFileSync(join(root, 'only-in-merge.txt'), 'made while merging\n');
+  git(root, 'add', '-A');
+  git(root, 'commit', '-q', '-m', 'Merge main');
+  writeFileSync(join(root, 'pic.png'), image);
+  writeFileSync(join(root, 'sjis.txt'), shiftJis);
+  git(root, 'add', '-A');
+  git(root, 'commit', '-q', '-m', 'Add an image and a Shift_JIS file');
+  const tip = git(root, 'rev-parse', 'HEAD');
+  git(root, 'switch', '-q', 'main');
+
+  const result = extract(root, "it's/work", '--output-dir', notes);
+  assert.equal(result.status, 0, result.stderr);
+  const folder = join(notes, "it's-work");
+  // The patch shows the merge edit and the original bytes.
+  const patch = readFileSync(join(folder, 'unique-commits.patch'));
+  assert.ok(patch.includes('+made while merging'));
+  assert.ok(patch.includes(shiftJis));
+  const summary = read(folder, 'summary.md');
+  assert.match(summary, /\* `only-in-merge\.txt` \(\+1 \/ -0\)/);
+  assert.match(summary, /\* `pic\.png` \(binary, only in the bundle\)/);
+
+  // Delete the branch and every commit that only it had, and then restore it.
+  git(root, 'branch', '-q', '-D', "it's/work");
+  git(root, 'reflog', 'expire', '--expire=now', '--all');
+  git(root, 'gc', '-q', '--prune=now');
+  assert.notEqual(
+    spawnSync('git', ['cat-file', '-e', tip], { cwd: root, env: ENV }).status,
+    0,
+  );
+  restore(root, summary);
+  assert.equal(git(root, 'rev-parse', "refs/heads/it's/work"), tip);
+  const show = (path) =>
+    spawnSync('git', ['show', `${tip}:${path}`], { cwd: root, env: ENV })
+      .stdout;
+  assert.ok(show('pic.png').equals(image));
+  assert.ok(show('sjis.txt').equals(shiftJis));
+  assert.equal(String(show('only-in-merge.txt')), 'made while merging\n');
+});
+
+test('both tips of diverged copies can be restored', () => {
+  const { root, notes } = makeRepoWithOrigin();
+  git(root, 'switch', '-q', '-c', 'div');
+  commit(root, 'shared work');
+  git(root, 'push', '-q', '-u', 'origin', 'div');
+  commit(root, 'remote work');
+  git(root, 'push', '-q', 'origin', 'div');
+  const remoteTip = git(root, 'rev-parse', 'HEAD');
+  git(root, 'reset', '-q', '--hard', 'HEAD~1');
+  commit(root, 'local work');
+  const localTip = git(root, 'rev-parse', 'HEAD');
+  git(root, 'switch', '-q', 'main');
+  assert.equal(extract(root, 'div', '--output-dir', notes).status, 0);
+  git(root, 'branch', '-q', '-D', 'div');
+  restore(root, read(notes, 'div', 'summary.md'));
+  assert.equal(git(root, 'rev-parse', 'refs/heads/div'), localTip);
+  assert.equal(git(root, 'rev-parse', 'refs/heads/div-remote-copy'), remoteTip);
+});
+
+test('a patch over 1 MB is extracted', () => {
+  const { root, notes } = makeRepo();
+  git(root, 'switch', '-q', '-c', 'large');
+  const body = 'a line of a large lockfile\n'.repeat(60000);
+  writeFileSync(join(root, 'lock.txt'), body);
+  git(root, 'add', '-A');
+  git(root, 'commit', '-q', '-m', 'large');
+  git(root, 'switch', '-q', 'main');
+  const result = extract(root, 'large', '--output-dir', notes);
+  assert.equal(result.status, 0, result.stderr);
+  const patch = read(notes, 'large', 'unique-commits.patch');
+  assert.ok(patch.length > body.length);
+});
+
+test('summary.md does not mark a branch as landed for a merge edit or a partial duplicate', () => {
+  const { root, notes } = makeRepo();
+  git(root, 'switch', '-q', '-c', 'evil');
+  commit(root, 'first');
+  git(root, 'switch', '-q', '-c', 'partial');
+  commit(root, 'unique');
+  git(root, 'switch', '-q', 'main');
+  commit(root, 'main work');
+  git(root, 'switch', '-q', 'evil');
+  git(root, 'merge', '-q', '--no-ff', '--no-commit', 'main');
+  writeFileSync(join(root, 'only-in-merge.txt'), 'fix\n');
+  git(root, 'add', '-A');
+  git(root, 'commit', '-q', '-m', 'Merge main');
+  git(root, 'switch', '-q', 'main');
+  git(root, 'cherry-pick', 'evil^1');
+  for (const name of ['evil', 'partial']) {
+    assert.equal(extract(root, name, '--output-dir', notes).status, 0);
+    assert.match(
+      read(notes, name, 'summary.md'),
+      /\*\*Disposition:\*\* Needs rebase/,
+    );
+  }
+  assert.match(
+    read(notes, 'evil', 'summary.md'),
+    /\*\*Merge commits with edits that main lacks:\*\* `[0-9a-f]{8}` \(`only-in-merge\.txt`\)/,
+  );
+});
+
+test('a bare commit hash is refused before anything is written, and a tag works', () => {
+  const { root, notes } = makeRepo();
+  branchWithWork(root, 'feature', 'feature work');
+  const tip = git(root, 'rev-parse', 'feature');
+  const refused = extract(root, tip, '--output-dir', notes);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /Create a branch at it first/);
+  assert.equal(existsSync(notes), false);
+
+  git(root, 'tag', '-a', '-m', 'tagged', 'kept', 'feature');
+  git(root, 'branch', '-q', '-D', 'feature');
+  const tagged = extract(root, 'kept', '--output-dir', notes);
+  assert.equal(tagged.status, 0, tagged.stderr);
+  git(root, 'tag', '-d', 'kept');
+  restore(root, read(notes, 'kept', 'summary.md'));
+  assert.equal(git(root, 'rev-parse', 'kept^{commit}'), tip);
 });

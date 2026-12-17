@@ -24,6 +24,10 @@
 //   since. A squash merge whose files the base changed later still lands in
 //   needs-rebase, so the skill sends those branches to audit-gh-branch-deletion
 //   before any rebase.
+// * Both checks skip merge commits, so a branch is never a deletion candidate
+//   while one of its merge commits holds an edit that the base does not have.
+//   The `mergeEdits` field and the reason name those merge commits.
+// * A branch is listed by its full name, also when a tag has the same name.
 // * Never deletes, rebases, pushes, or modifies any branch. Only reads.
 // Usage:
 //   node <skill-dir>/scripts/collect-branches.mjs
@@ -44,6 +48,9 @@
 //   summary table when --format markdown is given.
 // * Every record has `filesMatchBase`: true when every path that the branch's
 //   commits touched is the same on the base.
+// * Every record has `mergeEdits`: the merge commits whose own edits the base
+//   does not have, each with the `files` it edited, or `files: null` when the
+//   installed git cannot show merge edits (it needs Git 2.35 or later).
 // * A record for a branch with both copies adds `localAheadOfRemote`,
 //   `remoteAheadOfLocal`, `localDisposition`, and `remoteDisposition`.
 // * The Markdown table labels a branch with no copy on the remote "Local only".
@@ -53,6 +60,9 @@
 //   then one status line summarizing counts per disposition.
 // * Exit codes: 0 success, 1 git failure, 2 invalid arguments.
 // Version history:
+// * v1.3 - 2026-12-17 - Never mark a branch as a deletion candidate while a merge commit on it holds
+//   an edit that the base lacks, and name that merge. Read up to 64 MB of git output instead of
+//   1 MB. Exit 1 on every git failure, as documented. Keep the branch name when a tag shares it.
 // * v1.2 - 2026-12-08 - Mark a branch as a deletion candidate when every file its commits touched
 //   matches the base, so a squash merge of several commits is no longer "needs-rebase". Correct
 //   the reasons that claimed `git cherry` detects every squash merge, point needs-rebase and
@@ -66,6 +76,9 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
+// Node's default spawn buffer is 1 MB, which one large lockfile overflows with ENOBUFS.
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
+
 function printUsage() {
   console.log(`Usage: node collect-branches.mjs [options]
 
@@ -76,7 +89,8 @@ with \`remoteGone: true\` instead of being deleted.
 
 A branch is a deletion candidate when \`git cherry\` finds every commit on the
 base, or when every file its commits touched matches the base (a squash merge
-of several commits). Check deletion candidates and needs-rebase branches with
+of several commits). It is never one while a merge commit on it holds an edit
+that the base does not have. Check deletion candidates and needs-rebase branches with
 the audit-gh-branch-deletion skill before deleting or rebasing them.
 
 Options:
@@ -101,7 +115,10 @@ function fail(code, message) {
 }
 
 function git(args) {
-  const result = spawnSync('git', args, { encoding: 'utf8' });
+  const result = spawnSync('git', args, {
+    encoding: 'utf8',
+    maxBuffer: GIT_MAX_BUFFER,
+  });
   if (result.error) fail(1, `Failed to run git: ${result.error.message}`);
   return result;
 }
@@ -109,7 +126,7 @@ function git(args) {
 function gitOk(args, { allowEmpty = false } = {}) {
   const r = git(args);
   if (r.status !== 0) {
-    fail(r.status || 1, `git ${args.join(' ')} failed:\n${r.stderr.trim()}`);
+    fail(1, `git ${args.join(' ')} failed:\n${r.stderr.trim()}`);
   }
   if (!allowEmpty && r.stdout == null) return '';
   return r.stdout;
@@ -200,8 +217,9 @@ function resolveBaseRef(opts) {
 
 function listLocalBranches() {
   // name TAB lastDate TAB lastAuthor TAB upstream TAB upstreamTrack
+  // refname:short would print "heads/v1.0" for a branch that shares its name with a tag.
   const fmt =
-    '%(refname:short)\t%(committerdate:short)\t%(authorname)\t%(upstream:short)\t%(upstream:track)';
+    '%(refname:lstrip=2)\t%(committerdate:short)\t%(authorname)\t%(upstream:short)\t%(upstream:track)';
   const out = gitOk(['for-each-ref', `--format=${fmt}`, 'refs/heads/']);
   return out
     .split('\n')
@@ -219,7 +237,7 @@ function listLocalBranches() {
 }
 
 function listRemoteBranches(remote) {
-  const fmt = '%(refname:short)\t%(committerdate:short)\t%(authorname)';
+  const fmt = '%(refname:lstrip=2)\t%(committerdate:short)\t%(authorname)';
   const out = gitOk([
     'for-each-ref',
     `--format=${fmt}`,
@@ -294,6 +312,73 @@ function filesMatchBase(baseRef, ref) {
   return !diff.stdout.split('\0').some((path) => paths.has(path));
 }
 
+// The merge commits whose own edits the base does not have. `git cherry` and
+// `git log --name-only` both skip merge commits, so an edit made while merging,
+// such as a conflict resolution, is invisible to the two checks above.
+// Each result is { commit, files }, where files are the edited paths that differ
+// from the base. files is null when this git cannot show merge edits
+// (`--remerge-diff` needs Git 2.35 or later), so such a merge is never assumed
+// to be on the base.
+function unlandedMergeEdits(baseRef, ref) {
+  const range = `${baseRef}..${ref}`;
+  const merges = gitOk(['log', '--merges', '--format=%H %P', range])
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => line.split(' '));
+  if (merges.length === 0) return [];
+  const unknown = merges.map(([commit]) => ({ commit, files: null }));
+  const shown = gitTry([
+    'log',
+    '--merges',
+    '--remerge-diff',
+    '--name-only',
+    '--no-renames',
+    '-z',
+    '--format=%x1e%H',
+    range,
+  ]);
+  const diff = gitTry([
+    'diff',
+    '--name-only',
+    '--no-renames',
+    '-z',
+    baseRef,
+    ref,
+  ]);
+  if (!shown.ok || !diff.ok) return unknown;
+  const differs = new Set(diff.stdout.split('\0').filter(Boolean));
+  const edited = new Map();
+  for (const entry of shown.stdout.split('\x1e').slice(1)) {
+    const [commit, ...paths] = entry.split('\0');
+    edited.set(
+      commit,
+      paths.map((path) => path.replace(/^\n/, '')),
+    );
+  }
+  for (const [commit, ...parents] of merges) {
+    if (parents.length <= 2) continue;
+    // Git has no remerge diff for an octopus merge, so take the paths that
+    // differ from every parent.
+    const combined = gitTry([
+      'diff-tree',
+      '-r',
+      '--no-commit-id',
+      '--cc',
+      '--name-only',
+      '-z',
+      commit,
+    ]);
+    if (!combined.ok) return unknown;
+    edited.set(commit, combined.stdout.split('\0'));
+  }
+  return merges
+    .map(([commit]) => ({
+      commit,
+      files: (edited.get(commit) ?? []).filter((path) => differs.has(path)),
+    }))
+    .filter((merge) => merge.files.length > 0);
+}
+
 function cherryStats(baseRef, ref) {
   const r = gitTry(['cherry', baseRef, ref]);
   if (!r.ok) return { unique: 0, duplicated: 0 };
@@ -325,6 +410,7 @@ function classify({
   lastDate,
   cherry,
   matchesBase,
+  mergeEdits,
   staleCutoffDate,
 }) {
   if (merged || ahead === 0) {
@@ -333,7 +419,7 @@ function classify({
       reason: merged ? 'Fully merged into base' : 'No commits ahead of base',
     };
   }
-  if (cherry.unique === 0 && cherry.duplicated > 0) {
+  if (cherry.unique === 0 && cherry.duplicated > 0 && mergeEdits.length === 0) {
     return {
       disposition: 'deletion-candidate',
       reason:
@@ -408,12 +494,28 @@ function copyDivergence(left, right) {
   return { leftOnly, rightOnly };
 }
 
-// Classify one ref (a local branch or a remote-tracking branch).
-function inspectRef({ baseRef, ref, lastDate, staleCutoffDate }) {
-  const { ahead, behind } = aheadBehind(baseRef, ref);
-  const merged = isMerged(baseRef, ref);
-  const cherry = cherryStats(baseRef, ref);
-  const matchesBase = !merged && ahead > 0 && filesMatchBase(baseRef, ref);
+// Name the merge commits whose edits the base lacks, for the reason column.
+function mergeEditsNote(mergeEdits) {
+  if (mergeEdits.length === 0) return '';
+  const names = mergeEdits.map((m) => m.commit.slice(0, 8)).join(', ');
+  const unknown = mergeEdits.some((m) => m.files === null);
+  return unknown
+    ? `; could not check the edits in merge commit(s) ${names} (needs Git 2.35 or later)`
+    : `; merge commit(s) ${names} hold edits that the base lacks, which a rebase drops`;
+}
+
+// Classify one ref (a local branch or a remote-tracking branch). fullRef is the
+// name that git reads, so a tag with the same name as the branch never wins.
+function inspectRef({ baseRef, ref, fullRef, lastDate, staleCutoffDate }) {
+  const { ahead, behind } = aheadBehind(baseRef, fullRef);
+  const merged = isMerged(baseRef, fullRef);
+  const cherry = cherryStats(baseRef, fullRef);
+  const mergeEdits = merged ? [] : unlandedMergeEdits(baseRef, fullRef);
+  const matchesBase =
+    !merged &&
+    ahead > 0 &&
+    mergeEdits.length === 0 &&
+    filesMatchBase(baseRef, fullRef);
   const cls = classify({
     merged,
     ahead,
@@ -421,9 +523,20 @@ function inspectRef({ baseRef, ref, lastDate, staleCutoffDate }) {
     lastDate,
     cherry,
     matchesBase,
+    mergeEdits,
     staleCutoffDate,
   });
-  return { ref, ahead, behind, merged, cherry, matchesBase, ...cls };
+  return {
+    ref,
+    ahead,
+    behind,
+    merged,
+    cherry,
+    matchesBase,
+    mergeEdits,
+    ...cls,
+    reason: `${cls.reason}${mergeEditsNote(mergeEdits)}`,
+  };
 }
 
 // List the remote-tracking refs whose branch is gone from the remote, without
@@ -464,6 +577,7 @@ function buildIndex(opts, goneRemoteBranches = null) {
     const stats = inspectRef({
       baseRef,
       ref: local.name,
+      fullRef: `refs/heads/${local.name}`,
       lastDate: local.lastDate,
       staleCutoffDate,
     });
@@ -486,6 +600,7 @@ function buildIndex(opts, goneRemoteBranches = null) {
       cherryDuplicated: stats.cherry.duplicated,
       duplicatedElsewhere: stats.cherry.duplicated > 0,
       filesMatchBase: stats.matchesBase,
+      mergeEdits: stats.mergeEdits,
       disposition: stats.disposition,
       reason: stats.reason,
       baseRef,
@@ -500,6 +615,7 @@ function buildIndex(opts, goneRemoteBranches = null) {
     const remoteStats = inspectRef({
       baseRef,
       ref,
+      fullRef: `refs/remotes/${ref}`,
       lastDate: remote.lastDate,
       staleCutoffDate,
     });
@@ -514,8 +630,8 @@ function buildIndex(opts, goneRemoteBranches = null) {
           ? local
           : remoteStats;
       const { leftOnly: remoteOnly, rightOnly: localOnly } = copyDivergence(
-        ref,
-        remote.name,
+        `refs/remotes/${ref}`,
+        `refs/heads/${remote.name}`,
       );
       const notes = [];
       if (localOnly > 0) {
@@ -541,6 +657,7 @@ function buildIndex(opts, goneRemoteBranches = null) {
         cherryDuplicated: pick.cherry.duplicated,
         duplicatedElsewhere: pick.cherry.duplicated > 0,
         filesMatchBase: pick.matchesBase,
+        mergeEdits: pick.mergeEdits,
         localAheadOfRemote: localOnly,
         remoteAheadOfLocal: remoteOnly,
         localDisposition: local.disposition,
@@ -568,6 +685,7 @@ function buildIndex(opts, goneRemoteBranches = null) {
         cherryDuplicated: remoteStats.cherry.duplicated,
         duplicatedElsewhere: remoteStats.cherry.duplicated > 0,
         filesMatchBase: remoteStats.matchesBase,
+        mergeEdits: remoteStats.mergeEdits,
         disposition: remoteStats.disposition,
         reason: remoteStats.reason,
         baseRef,
@@ -619,7 +737,9 @@ function buildMarkdown(index) {
   const rows = index.branches.map((b) => {
     const dup =
       b.cherryDuplicated > 0 && b.cherryUnique === 0
-        ? 'Yes (all)'
+        ? b.mergeEdits.length > 0
+          ? 'All but merge edits'
+          : 'Yes (all)'
         : b.cherryDuplicated > 0
           ? `Partial (${b.cherryDuplicated}/${b.cherryDuplicated + b.cherryUnique})`
           : b.filesMatchBase
@@ -687,8 +807,7 @@ function main() {
       // cannot corrupt the JSON on stdout.
       stdio: ['ignore', 2, 2],
     });
-    if (r.status !== 0)
-      fail(r.status || 1, '`git fetch --all --no-prune` failed.');
+    if (r.status !== 0) fail(1, '`git fetch --all --no-prune` failed.');
     goneRemoteBranches = listGoneRemoteBranches(opts.remote);
     if (goneRemoteBranches === null) {
       console.error(
