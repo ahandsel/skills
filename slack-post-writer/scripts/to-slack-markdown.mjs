@@ -21,15 +21,21 @@
 //   * HTML comments and front matter are removed, trailing spaces are trimmed, and runs of
 //     blank lines collapse to one.
 // * Warns about what Slack cannot show well: bare URLs, links whose text is a URL, relative or
-//   local link targets, images, raw HTML, reference links with no definition, and escaped
-//   formatting characters.
-// * A fence opens as CommonMark says: at most 3 spaces of indent (or 3 past the content column
-//   of a list item), and never with a backtick in a backtick fence's info string, so a line that
-//   starts with a code span such as ```js``` is not a fence.
-//   Every indented line after the first line of an indented code block is code too.
+//   local link targets, images, raw HTML, comments that are never closed, reference links with
+//   no definition, and escaped formatting characters.
+// * An HTML comment that is never closed in its paragraph or block stays as text, with a
+//   warning, so no text after it is lost.
+// * Code stays as written. A block scanner follows the CommonMark rules, also inside list items
+//   and blockquotes: a fence can start on a list item line (`1. ```bash`), and a line that
+//   starts with a code span such as ```js``` is not a fence. HTML other than comments is read
+//   as text, because Slack shows it as text.
+// * Slack ends emphasis and inline code at a line break, so a span that wraps over lines is
+//   closed and opened again on each line, or kept whole with --join-lines.
+// * Text right below a table gets a blank line above it, so it does not join the last bullet.
 // * Reads stdin with a blocking read, so a slow pipe works.
 // * --join-lines joins soft-wrapped lines (one sentence per line) into one line per paragraph
-//   or list item, because Slack shows every line break.
+//   or list item, because Slack shows every line break. Japanese and Chinese lines join without
+//   a space.
 //
 // Usage:
 //   node <skill-dir>/scripts/to-slack-markdown.mjs post.md
@@ -44,6 +50,11 @@
 //   posting, 2 = usage or input error, including --out set to the input file.
 //
 // Version history:
+// * v1.3 - 2026-12-17 - Keep code in fences that start on a list item line or sit in a
+//   blockquote, and comments in indented code, with a CommonMark block scanner. Keep the text
+//   after a comment that is never closed, and warn. Convert emphasis and inline code that wrap
+//   over lines. Keep text below a table apart from the last bullet. Join Japanese and Chinese
+//   lines without a space.
 // * v1.2 - 2026-12-08 - Read a slow stdin pipe without an EAGAIN crash. Do not open a fence on a
 //   line that starts with a code span (```js```) or that is indented 4 or more spaces past its
 //   list item, and keep every line of an indented code block. Remove Markdown backslash escapes
@@ -65,8 +76,6 @@ import { parseArgs } from 'node:util';
 
 class InputError extends Error {}
 
-// A fence line: indent, a run of 3 or more backticks or tildes, and the info string.
-const FENCE_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
 const LIST_RE = /^(\s*)([*+-]|\d{1,9}[.)])(?:([ \t]+)(.*))?$/;
 const THEMATIC_RE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 const ATX_RE = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
@@ -82,9 +91,28 @@ const SLACK_MARKERS = '*_~`';
 const INLINE_LINK_RE =
   /(!?)\[((?:[^[\]\\]|\\.)*)\]\(\s*(<[^>\n]*>|(?:[^\s()\\]|\\.|\((?:[^\s()\\]|\\.)*\))*)(?:\s+("[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g;
 
+// The list and quote markers before the text of a paragraph, on its first line and on the others.
+const FIRST_MARKERS_RE = /^(?:[\s>]|(?:[*+-]|\d{1,9}[.)])(?=\s))*/;
+const NEXT_MARKERS_RE = /^[\s>]*/;
+// Text that Japanese and Chinese write without spaces between sentences.
+const CJK =
+  '\\p{sc=Han}\\p{sc=Hiragana}\\p{sc=Katakana}\\u3000-\\u303f\\uff01-\\uff60';
+const CJK_END_RE = new RegExp(`[${CJK}]$`, 'u');
+const CJK_START_RE = new RegExp(`^[${CJK}]`, 'u');
+
 // Placeholders for emphasis markers while the other emphasis rules run.
 const BOLD = '\u0001';
 const ITALIC = '\u0002';
+// The Slack form of each Markdown emphasis marker.
+const SLACK_MARKER_OF = {
+  '***': '*_',
+  ___: '*_',
+  '**': '*',
+  __: '*',
+  '*': '_',
+  _: '_',
+  '~~': '~',
+};
 
 function printUsage() {
   console.log(
@@ -98,6 +126,7 @@ function printUsage() {
       '',
       'Options:',
       '  --join-lines   Join soft-wrapped lines into one line per paragraph or list item.',
+      '                 Japanese and Chinese lines join without a space.',
       '  --out <file>   Write the result to this file instead of stdout. It must not be',
       '                 the input file.',
       '  --json         Print { output, warnings, notes } as JSON on stdout.',
@@ -164,54 +193,247 @@ function writeOutput(path, text) {
   }
 }
 
-// Width of leading whitespace, with tab stops every 4 columns.
-function indentWidth(line) {
+// ---------------------------------------------------------------------------
+// Block scanner
+
+const SCAN_ITEM_RE = /^(?:[*+-]|(\d{1,9})[.)])(?=[ \t]|$)/;
+const SCAN_FENCE_RE = /^(`{3,}|~{3,})(.*)$/;
+const SCAN_BREAK_RE = /^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const SCAN_DEFINITION_RE =
+  /^\[(?:[^[\]\\]|\\.)+\]:[ \t]*(?:<[^<>]*>|[^\s<]\S*)(?:[ \t]+("[^"]*"|'[^']*'|\([^()]*\)))?$/;
+const SCAN_TITLE_RE = /^(?:"[^"]*"|'[^']*'|\([^()]*\))$/;
+// The start and the end of each kind of HTML block, in the order of the CommonMark list.
+// A `null` end means that the block runs to the next blank line.
+const SCAN_HTML = [
+  [
+    /^<(?:script|pre|style|textarea)(?:[\s>]|$)/i,
+    /<\/(?:script|pre|style|textarea)>/i,
+  ],
+  [/^<!--/, /-->/],
+  [/^<\?/, /\?>/],
+  [/^<![A-Za-z]/, />/],
+  [/^<!\[CDATA\[/, /\]\]>/],
+  [
+    /^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:\s|\/?>|$)/i,
+    null,
+  ],
+];
+// A line that holds one complete tag starts an HTML block too, but not inside a paragraph.
+const SCAN_TAG_RE =
+  /^(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:@#][\w.:@-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*\/?>|<\/[A-Za-z][A-Za-z0-9-]*\s*>)\s*$/;
+
+// Turn leading tabs into spaces, with tab stops every 4 columns, for text at `column`.
+function expandIndent(text, column) {
+  const [lead] = /^[ \t]*/.exec(text);
+  if (!lead.includes('\t')) return text;
   let width = 0;
-  for (const ch of /^[ \t]*/.exec(line)[0]) {
-    width = ch === '\t' ? width + 4 - (width % 4) : width + 1;
-  }
-  return width;
+  for (const ch of lead) width += ch === '\t' ? 4 - ((column + width) % 4) : 1;
+  return ' '.repeat(width) + text.slice(lead.length);
 }
 
-// A fence opens with 3 or more backticks or tildes, indented at most 3 columns past `base`,
-// the content column of the list item that holds the line (0 outside a list).
-// A backtick fence's info string cannot contain a backtick, so a line that starts with a
-// code span such as ```js``` does not open a fence.
-function fenceOpen(line, base = 0) {
-  const m = FENCE_RE.exec(line);
-  if (!m || indentWidth(line) - base > 3) return null;
-  if (m[2][0] === '`' && m[3].includes('`')) return null;
-  return { char: m[2][0], length: m[2].length, base };
-}
-
-function isFenceClose(line, fence) {
-  const m = FENCE_RE.exec(line);
-  return (
-    m !== null &&
-    /^[ \t]*$/.test(m[3]) &&
-    m[2][0] === fence.char &&
-    m[2].length >= fence.length &&
-    indentWidth(line) - fence.base <= 3
-  );
-}
-
-// Follows the content columns of open list items, so a fence inside a list item may be
-// indented up to 3 columns past the item's content column, as CommonMark allows.
-// Call it on each line outside a fence; it returns the content column that holds the line.
-function createListTracker() {
-  const columns = [];
-  return (line) => {
-    if (line.trim() === '') return columns.at(-1) ?? 0;
-    const indent = indentWidth(line);
-    while (columns.length > 0 && indent < columns.at(-1)) columns.pop();
-    const base = columns.at(-1) ?? 0;
-    const item = LIST_RE.exec(line);
-    if (item && indent - base <= 3) {
-      const gap = item[3] ? item[3].replace(/\t/g, '    ').length : 1;
-      columns.push(indent + item[2].length + (gap > 4 ? 1 : gap));
+// Report the block that holds each line, as CommonMark parses blocks, so code and HTML are
+// never read as prose, also inside list items and blockquotes.
+// Each line gets { kind, text, depth, start }:
+// * kind: 'blank', 'fence', 'code' (an indented code block), 'html', 'heading', 'setext' (an
+//   underline), 'break' (a thematic break or a `:::` line), 'text', or 'front' (before `from`).
+// * text: the line after its list and quote markers. depth: how many of them hold the line.
+// * start: the index of the first line of the fence, the HTML block, or the paragraph. For an
+//   underline, it is the first line of the heading text, after any link definitions.
+// `unclosed` is the index of a top-level fence or HTML block that is never closed, or -1.
+function scanBlocks(lines, from = 0) {
+  const blocks = [];
+  let open = []; // The list items ({ width }) and quotes ({ quote }) that hold the line.
+  let leaf = null; // The open fence, indented code, HTML block, or paragraph.
+  for (let i = 0; i < lines.length; i += 1) {
+    if (i < from) {
+      blocks.push({ kind: 'front', text: lines[i], depth: 0, start: 0 });
+      continue;
     }
-    return base;
-  };
+    let column = 0;
+    let text = expandIndent(lines[i], 0);
+    const take = (count) => {
+      column += count;
+      text = expandIndent(text.slice(count), column);
+    };
+    const indent = () => /^ */.exec(text)[0].length;
+    const isBlank = () => /^[ \t]*$/.test(text);
+    const add = (kind, start = i) =>
+      blocks.push({ kind, text, depth: open.length, start });
+
+    // Find the open containers that still hold this line.
+    let held = 0;
+    for (; held < open.length; held += 1) {
+      const container = open[held];
+      if (container.quote) {
+        if (indent() > 3 || text[indent()] !== '>') break;
+        take(indent() + 1);
+        if (text[0] === ' ') take(1);
+      } else if (isBlank()) {
+        if (container.empty) break;
+        take(Math.min(indent(), container.width));
+      } else if (indent() >= container.width) {
+        take(container.width);
+        container.empty = false;
+      } else break;
+    }
+    const inside = held === open.length;
+    // Only a paragraph can go on without the markers of its containers.
+    if (!inside && !leaf?.paragraph) leaf = null;
+
+    if (leaf?.fence) {
+      add('fence', leaf.start);
+      const close = SCAN_FENCE_RE.exec(text.trimStart());
+      if (
+        close &&
+        indent() <= 3 &&
+        close[1][0] === leaf.fence[0] &&
+        close[1].length >= leaf.fence.length &&
+        /^[ \t]*$/.test(close[2])
+      ) {
+        leaf = null;
+      }
+      continue;
+    }
+    if (leaf?.html && (leaf.end || !isBlank())) {
+      add('html', leaf.start);
+      if (leaf.end?.test(text)) leaf = null;
+      continue;
+    }
+    if (isBlank()) {
+      open = open.slice(0, held);
+      if (!leaf?.code) leaf = null;
+      add('blank');
+      continue;
+    }
+    if (leaf?.code && indent() > 3) {
+      add('code', leaf.start);
+      continue;
+    }
+
+    // A title may follow its link definition on the next line.
+    if (leaf?.untitled && inside && SCAN_TITLE_RE.test(text.trim())) {
+      add('text');
+      leaf = { paragraph: true, start: i + 1, untitled: false };
+      continue;
+    }
+    // After link definitions alone, the next line starts a new block.
+    let paragraph = leaf?.paragraph && leaf.start < i ? leaf : null;
+    leaf = null;
+    // A new block closes the open paragraph, and the containers that do not hold the line.
+    const begin = () => {
+      open = open.slice(0, held);
+      paragraph = null;
+    };
+    while (blocks.length === i) {
+      const pad = indent();
+      const body = text.slice(pad);
+      if (pad > 3) {
+        if (paragraph) break;
+        begin();
+        add('code');
+        leaf = { code: true, start: i };
+        break;
+      }
+      const fence = SCAN_FENCE_RE.exec(body);
+      const html = SCAN_HTML.find(([start]) => start.test(body));
+      const item = SCAN_ITEM_RE.exec(body);
+      const isEmptyItem =
+        item !== null && /^[ \t]*$/.test(body.slice(item[0].length));
+      if (body[0] === '>') {
+        begin();
+        take(pad + 1);
+        if (text[0] === ' ') take(1);
+        open.push({ quote: true });
+        held = open.length;
+        if (isBlank()) add('blank');
+      } else if (/^#{1,6}(?:[ \t]|$)/.test(body)) {
+        begin();
+        add('heading');
+      } else if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) {
+        begin();
+        add('fence');
+        leaf = { fence: fence[1], start: i };
+      } else if (html || (!paragraph && SCAN_TAG_RE.test(body))) {
+        begin();
+        add('html');
+        const end = html?.[1] ?? null;
+        if (!end?.test(body)) leaf = { html: true, end, start: i };
+      } else if (paragraph && inside && /^(?:=+|-+)[ \t]*$/.test(body)) {
+        add('setext', paragraph.start);
+        paragraph = null;
+      } else if (SCAN_BREAK_RE.test(body) || body.startsWith(':::')) {
+        begin();
+        add('break');
+      } else if (
+        item &&
+        // Only a bullet or a 1 with text after it can start a list inside a paragraph.
+        !(paragraph && inside && (isEmptyItem || Number(item[1] ?? 1) !== 1))
+      ) {
+        begin();
+        take(pad + item[0].length);
+        const gap = indent();
+        const padding = isEmptyItem || gap > 4 ? 1 : gap;
+        take(Math.min(gap, padding));
+        open.push({
+          width: pad + item[0].length + padding,
+          empty: isEmptyItem,
+        });
+        held = open.length;
+        if (isEmptyItem) add('blank');
+      } else break;
+    }
+    if (blocks.length > i) continue;
+
+    // Paragraph text. Link definitions at its start are not part of the paragraph.
+    if (!paragraph) {
+      begin();
+      paragraph = { paragraph: true, start: i, untitled: false };
+    }
+    if (paragraph.start === i) {
+      const definition = SCAN_DEFINITION_RE.exec(text.trim());
+      if (definition) paragraph.start = i + 1;
+      paragraph.untitled = definition !== null && !definition[1];
+    }
+    leaf = paragraph;
+    add('text', Math.min(paragraph.start, i));
+  }
+  const unclosed =
+    leaf && open.length === 0 && (leaf.fence || leaf.end) ? leaf.start : -1;
+  return { blocks, unclosed };
+}
+
+// Scan the blocks of a post. Only comments count as HTML blocks, because Slack shows other
+// HTML as text and reads a fence inside it as code. Markdown hides everything after a comment
+// block that is never closed, so such a `<!--` is read as text too, and no text is lost.
+function scanPost(lines) {
+  const masked = [...lines];
+  for (;;) {
+    const { blocks } = scanBlocks(masked);
+    const asText = blocks.flatMap(({ kind, start, text }, i) =>
+      kind === 'html' &&
+      start === i &&
+      !(
+        /^ *<!--/.test(text) &&
+        (text.includes('-->') || closesLater(masked, blocks, i))
+      )
+        ? [i]
+        : [],
+    );
+    if (asText.length === 0) return blocks;
+    // Each tag may change how the lines after it are read, so take the first one alone.
+    masked[asText[0]] = masked[asText[0]].replace('<', 'x');
+  }
+}
+
+// True when a later line of the same paragraph or HTML block holds `-->`.
+function closesLater(lines, blocks, i) {
+  const { kind, start } = blocks[i];
+  for (let k = i + 1; k < lines.length; k += 1) {
+    const next = blocks[k];
+    if (next.kind !== kind || next.start !== start) return false;
+    if (lines[k].includes('-->')) return true;
+  }
+  return false;
 }
 
 function unescapeMarkdown(text) {
@@ -314,9 +536,9 @@ function insideSpan(index, spans) {
   return spans.some(([start, end]) => index >= start && index < end);
 }
 
-// Remove HTML comments outside inline code. Returns the new text and whether a comment
-// is still open at the end of the line.
-function stripComments(text, state) {
+// Remove HTML comments outside inline code. `canClose` says whether a later line closes a
+// comment that this line opens; without one, `<!--` stays as text and sets `state.unclosed`.
+function stripComments(text, state, canClose) {
   let result = text;
   if (state.inComment) {
     const end = result.indexOf('-->');
@@ -334,6 +556,10 @@ function stripComments(text, state) {
       continue;
     }
     const end = result.indexOf('-->', start + 4);
+    if (end === -1 && !canClose) {
+      state.unclosed = true;
+      break;
+    }
     if (end === -1) {
       state.inComment = true;
       result = result.slice(0, start);
@@ -352,6 +578,86 @@ function stripComments(text, state) {
     state.count += 1;
   }
   return result;
+}
+
+// Find the emphasis and the code spans in a paragraph that run over a line break.
+function wrappedSpans(text) {
+  const spans = [];
+  let masked = text;
+  const mask = (start, end) => {
+    masked =
+      masked.slice(0, start) +
+      masked.slice(start, end).replace(/[^\n]/g, 'x') +
+      masked.slice(end);
+  };
+  for (const [start, end] of codeSpans(text)) {
+    spans.push({ start, end, marker: /^`+/.exec(text.slice(start))[0] });
+    mask(start, end);
+  }
+  // A marker inside a URL or after a backslash is not emphasis.
+  for (const re of [
+    /\]\((?:[^()\s]|\([^()\s]*\))*/g,
+    /https?:\/\/[^\s<>()[\]]*[^\s<>()[\]*_~]/g,
+    ESCAPE_RE,
+  ]) {
+    for (const m of masked.matchAll(re)) mask(m.index, m.index + m[0].length);
+  }
+  const open = [];
+  for (const { 0: marker, index } of masked.matchAll(/\*+|_+|~+/g)) {
+    if (!(marker in SLACK_MARKER_OF)) continue;
+    const before = masked[index - 1] ?? ' ';
+    const after = masked[index + marker.length] ?? ' ';
+    const splitsWords = ['***', '**', '~~'].includes(marker);
+    const match = open.findLastIndex((span) => span.marker === marker);
+    if (
+      match !== -1 &&
+      /\S/.test(before) &&
+      (splitsWords || !/\w/.test(after))
+    ) {
+      spans.push({ ...open[match], end: index + marker.length });
+      open.length = match;
+    } else if (/\S/.test(after) && (splitsWords || !/\w/.test(before))) {
+      open.push({ start: index, marker });
+    }
+  }
+  return spans
+    .filter(({ start, end }) => text.slice(start, end).includes('\n'))
+    .sort((a, b) => a.start - b.start);
+}
+
+// Slack ends bold, italic, strikethrough, and inline code at each line break, so close a
+// span at the end of its line and open it again on the next one. `carry` records the Slack
+// markers on both sides of the break, so --join-lines can drop them again.
+function splitWrappedSpans(entries) {
+  const heads = entries.map(
+    ({ text }, k) =>
+      (k === 0 ? FIRST_MARKERS_RE : NEXT_MARKERS_RE).exec(text)[0],
+  );
+  const parts = entries.map(({ text }, k) => text.slice(heads[k].length));
+  const spans = wrappedSpans(parts.join('\n'));
+  if (spans.length === 0) return;
+  let at = -1;
+  for (let k = 0; k < entries.length; k += 1) {
+    const before = spans.filter(({ start, end }) => start < at && end > at);
+    at += parts[k].length + 1;
+    const after = spans.filter(({ start, end }) => start < at && end > at);
+    const opening = before.map(({ marker }) => marker).join('');
+    const closing = after
+      .map(({ marker }) => marker)
+      .reverse()
+      .join('');
+    // The spaces or the backslash of a hard line break stay at the end of the line.
+    const [, content, lineEnd] = /^(.*?)(\\?\s*)$/.exec(parts[k]);
+    entries[k].text = heads[k] + opening + content + closing + lineEnd;
+    const slack = before.map(({ marker }) => SLACK_MARKER_OF[marker] ?? marker);
+    entries[k].carry = {
+      closing: slack
+        .map((m) => [...m].reverse().join(''))
+        .reverse()
+        .join(''),
+      opening: slack.join(''),
+    };
+  }
 }
 
 function convertInline(text, line, ctx, { heading = false } = {}) {
@@ -520,31 +826,31 @@ function convert(source, { joinLines = false } = {}) {
 
   // First pass: mark code, strip HTML comments, and collect link definitions.
   const kept = [];
-  const comments = { inComment: false, count: 0 };
-  let fence = null;
+  const comments = { inComment: false, unclosed: false, count: 0 };
   let definitionCount = 0;
-  let previousBlank = true;
-  let previousIndentedCode = false;
-  const listBase = createListTracker();
-  for (const entry of entries) {
-    if (fence) {
-      kept.push({ ...entry, code: true });
-      if (isFenceClose(entry.text, fence)) fence = null;
-      previousBlank = false;
-      previousIndentedCode = false;
-      continue;
-    }
-    const opener =
-      !comments.inComment && fenceOpen(entry.text, listBase(entry.text));
-    if (opener) {
-      fence = opener;
-      kept.push({ ...entry, code: true });
-      previousBlank = false;
-      previousIndentedCode = false;
+  const lines = entries.map((entry) => entry.text);
+  const blocks = scanPost(lines);
+  for (const [i, entry] of entries.entries()) {
+    const { kind, start } = blocks[i];
+    if (kind === 'fence' || kind === 'code') {
+      const opensFence = kind === 'fence' && start === i;
+      kept.push({ ...entry, code: true, opensFence });
       continue;
     }
     const hadText = entry.text.trim() !== '';
-    const text = stripComments(entry.text, comments);
+    const text = stripComments(
+      entry.text,
+      comments,
+      closesLater(lines, blocks, i),
+    );
+    if (comments.unclosed) {
+      comments.unclosed = false;
+      ctx.warn(
+        entry.line,
+        'HTML comment is never closed, so it stays as text; close it with --> or remove it',
+        entry.text.trim(),
+      );
+    }
     if (hadText && text.trim() === '') continue;
     const definition = text.match(DEFINITION_RE);
     if (definition) {
@@ -555,15 +861,20 @@ function convert(source, { joinLines = false } = {}) {
       definitionCount += 1;
       continue;
     }
-    // Indented code block: 4 or more spaces after a blank line, outside a list, and every
-    // indented line that follows it.
-    const indentedCode =
-      /^( {4}|\t)/.test(text) &&
-      (previousIndentedCode ||
-        (previousBlank && !LIST_RE.test(text) && !isInsideList(kept)));
-    kept.push({ ...entry, text, code: indentedCode });
-    previousBlank = text.trim() === '';
-    if (!previousBlank) previousIndentedCode = indentedCode;
+    kept.push({ ...entry, text, paragraph: kind === 'text' ? start : null });
+  }
+  for (let i = 0; i < kept.length; i += 1) {
+    const { paragraph } = kept[i];
+    if (paragraph === null || paragraph === undefined) continue;
+    let end = i + 1;
+    while (end < kept.length && kept[end].paragraph === paragraph) end += 1;
+    const group = kept.slice(i, end);
+    // Each row of a table is its own text.
+    if (
+      !group.some(({ text }) => text.includes('|') && DELIMITER_RE.test(text))
+    )
+      splitWrappedSpans(group);
+    i = end - 1;
   }
   if (comments.count > 0) ctx.note('Removed HTML comments.');
   if (definitionCount > 0) {
@@ -584,19 +895,46 @@ function convert(source, { joinLines = false } = {}) {
     }
     out.push({ text: code ? text : text.trimEnd(), code });
   };
-  const appendToPrevious = (content) => {
-    out.at(-1).text = `${out.at(-1).text} ${content}`.trimEnd();
+  const appendToPrevious = (content, carry) => {
+    let previous = out.at(-1).text;
+    let added = content;
+    if (
+      carry?.opening &&
+      previous.endsWith(carry.closing) &&
+      added.startsWith(carry.opening)
+    ) {
+      previous = previous.slice(0, -carry.closing.length);
+      added = added.slice(carry.opening.length);
+    }
+    // Japanese and Chinese sentences follow each other without a space.
+    const gap =
+      (CJK_END_RE.test(previous) && CJK_START_RE.test(added)) ||
+      /[\u3001\u3002\uff01\uff1f]$/.test(previous)
+        ? ''
+        : ' ';
+    out.at(-1).text = (previous + gap + added).trimEnd();
   };
 
   let stack = [];
   let lastContentIndent = 0;
   let joinable = false;
   let hardBreak = false;
+  // Put a list item on the stack, and return its marker with the Slack indent.
+  const openItem = (item) => {
+    const indent = item[1].replace(/\t/g, '    ').length;
+    while (stack.length > 0 && indent < stack.at(-1)) stack.pop();
+    const prefix = ' '.repeat(4 * stack.length) + item[2];
+    stack.push(indent + item[2].length + (item[3]?.length ?? 1));
+    lastContentIndent = prefix.length + 1;
+    return prefix;
+  };
 
   for (let i = 0; i < kept.length; i += 1) {
-    const { text: raw, line, code } = kept[i];
+    const { text: raw, line, code, opensFence, carry } = kept[i];
     if (code) {
-      push(raw, true);
+      // A fence that starts on a list item line opens that item too.
+      const item = opensFence && raw.match(LIST_RE);
+      push(item ? `${openItem(item)} ${item[4]}` : raw, true);
       joinable = false;
       continue;
     }
@@ -634,6 +972,13 @@ function convert(source, { joinLines = false } = {}) {
         line,
         code: false,
       }));
+      // Text right below the table would join the last list item.
+      if (j < kept.length && (kept[j].code || kept[j].text.trim() !== '')) {
+        listLines.push({ text: '', line, code: false });
+        ctx.note(
+          'Added a blank line after a table, so the text below it stays separate.',
+        );
+      }
       kept.splice(i, j - i, ...listLines);
       ctx.note('Turned tables into bulleted lists.');
       i -= 1;
@@ -673,17 +1018,9 @@ function convert(source, { joinLines = false } = {}) {
 
     const item = raw.match(LIST_RE);
     if (item) {
-      const indent = item[1].replace(/\t/g, '    ').length;
-      const marker = item[2];
       const content = (item[4] ?? '').trim();
-      const sourceContentIndent =
-        indent + marker.length + (item[3]?.length ?? 1);
-      while (stack.length > 0 && indent < stack.at(-1)) stack.pop();
-      const level = stack.length;
-      stack.push(sourceContentIndent);
-      const prefix = ' '.repeat(4 * level) + marker;
+      const prefix = openItem(item);
       push(content ? `${prefix} ${convertInline(content, line, ctx)}` : prefix);
-      lastContentIndent = prefix.length + 1;
       joinable = content !== '';
       hardBreak = endsWithHardBreak(raw);
       continue;
@@ -704,7 +1041,7 @@ function convert(source, { joinLines = false } = {}) {
     const continuation = stack.length > 0 && (/^\s/.test(raw) || joinable);
     if (!continuation) stack = [];
     if (joinLines && joinable && !hardBreak) {
-      appendToPrevious(content);
+      appendToPrevious(content, carry);
     } else {
       push(continuation ? ' '.repeat(lastContentIndent) + content : content);
     }
@@ -717,16 +1054,6 @@ function convert(source, { joinLines = false } = {}) {
   const output =
     out.length > 0 ? `${out.map((entry) => entry.text).join('\n')}\n` : '';
   return { output, warnings, notes };
-}
-
-// True when the last non-blank, non-code line before a blank line belongs to a list item.
-function isInsideList(kept) {
-  for (let i = kept.length - 1; i >= 0; i -= 1) {
-    const text = kept[i].text;
-    if (text.trim() === '' || kept[i].code) continue;
-    return LIST_RE.test(text) || /^\s+\S/.test(text);
-  }
-  return false;
 }
 
 function main() {

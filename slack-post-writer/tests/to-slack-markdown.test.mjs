@@ -7,6 +7,10 @@
 // Output:
 // * node:test results; file-based tests write to a temporary folder that is removed afterward.
 // Version history:
+// * v1.3 - 2026-12-17 - Add tests for fences on list item lines and in blockquotes, comments
+//   that are never closed, wrapped emphasis, text below a table, and Japanese with
+//   --join-lines, and for hard line breaks, mailto links, quotes, thematic breaks, and fence
+//   closers, which no test covered.
 // * v1.2 - 2026-12-08 - Add tests for a slow stdin pipe, a code span at the start of a line,
 //   fence indentation, indented code, and Markdown backslash escapes.
 // * v1.1 - 2026-12-08 - Add tests for the SKILL.md Write mode example, an --out path that is
@@ -17,6 +21,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   existsSync,
+  linkSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -418,4 +423,258 @@ test('an escaped marker that Slack could read as formatting gets a warning', () 
   assert.equal(status, 1);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0].message, /may show as formatting in Slack/);
+});
+
+const post = (...lines) => `${lines.join('\n')}\n`;
+
+test('a code fence on a list item line is code, and the text after it is not', () => {
+  for (const block of [
+    ['1. ```bash', '   # install **x**', '   npm i', '   ```'],
+    ['- ```js', '  a*b*c', '  ```'],
+    ['- - ~~~', '    # note', '    ~~~'],
+    ['1. ````md', '   ```', '   **x**', '   `````'],
+  ]) {
+    const { output } = convert(post(...block, '', 'After **b**.'));
+    assert.equal(output, post(...block, '', 'After *b*.'));
+  }
+  // A fence that is never closed ends with its list item.
+  assert.equal(
+    convert(post('- ```', '  a*b*c', '', '**x**')).output,
+    post('- ```', '  a*b*c', '', '*x*'),
+  );
+  // The item stays open after its fence, and a nested one gets the Slack indent.
+  assert.equal(
+    convert(
+      post(
+        '1. ```',
+        '   a*b*c',
+        '   ```',
+        '',
+        '   Then **go**.',
+        '2. Next',
+        '   * ```',
+        '     a*b*c',
+        '     ```',
+      ),
+    ).output,
+    post(
+      '1. ```',
+      '   a*b*c',
+      '   ```',
+      '',
+      '   Then *go*.',
+      '2. Next',
+      '    * ```',
+      '     a*b*c',
+      '     ```',
+    ),
+  );
+});
+
+test('a code fence in a blockquote is left unchanged', () => {
+  const { output } = convert(
+    post(
+      '> Note **b**',
+      '>',
+      '> ```js',
+      '> a **b** c',
+      '> ```',
+      '',
+      '**After**',
+    ),
+  );
+  assert.equal(
+    output,
+    post('> Note *b*', '>', '> ```js', '> a **b** c', '> ```', '', '*After*'),
+  );
+});
+
+test('only a matching fence closes a code block', () => {
+  const code = [
+    '````md',
+    '```',
+    '**x**',
+    '~~~~',
+    '**y**',
+    '````js',
+    '**w**',
+    '````',
+  ];
+  assert.equal(convert(post(...code, '**z**')).output, post(...code, '*z*'));
+});
+
+test('a comment that is never closed stays as text, with a warning', () => {
+  const inline = convert(
+    post('Type <!-- to open a comment.', '', 'The **rest** stays.'),
+  );
+  assert.equal(
+    inline.output,
+    post('Type <!-- to open a comment.', '', 'The *rest* stays.'),
+  );
+  assert.equal(inline.status, 1);
+  assert.deepEqual(
+    inline.warnings.map(({ line, message }) => [
+      line,
+      /never closed/.test(message),
+    ]),
+    [[1, true]],
+  );
+  const block = convert(
+    post('# A', '', '<!-- note', '', 'The **rest** stays.'),
+  );
+  assert.equal(
+    block.output,
+    post('*A*', '', '<!-- note', '', 'The *rest* stays.'),
+  );
+  assert.equal(block.warnings[0].line, 3);
+  // A closed comment is still removed, over several lines and blank lines too.
+  assert.equal(
+    convert(
+      post('a <!-- b', 'c --> d', '', '<!--', '', '**x**', '', '-->', '', 'e'),
+    ).output,
+    post('a', 'd', '', 'e'),
+  );
+});
+
+test('a comment in inline code or indented code is left unchanged', () => {
+  const input = post(
+    'Use `<!-- x -->`.',
+    '',
+    '    <!-- keep -->',
+    '    a *b* c',
+  );
+  assert.equal(convert(input).output, input);
+});
+
+test('emphasis and inline code that wrap over lines convert on each line', () => {
+  const input = post(
+    '**bold over',
+    'two lines** and *it',
+    'alic*, ~~st',
+    'rike~~, `co*d*',
+    'e`.',
+    '',
+    '* ***all',
+    '  three*** x',
+    '',
+    '> **quoted',
+    '> bold**',
+  );
+  assert.equal(
+    convert(input).output,
+    post(
+      '*bold over*',
+      '*two lines* and _it_',
+      '_alic_, ~st~',
+      '~rike~, `co*d*`',
+      '`e`.',
+      '',
+      '* *_all_*',
+      '  *_three_* x',
+      '',
+      '> *quoted*',
+      '> *bold*',
+    ),
+  );
+  assert.equal(
+    convert(
+      post('**bold over', 'two** and `co', 'de`.', '', '* ***a', '  b***'),
+      ['--join-lines'],
+    ).output,
+    post('*bold over two* and `co de`.', '', '* *_a b_*'),
+  );
+});
+
+test('a marker without a partner on another line stays as it is', () => {
+  const input = post('2 * 3 **', 'a_b and https://e.com/a_b*', 'c_d * e');
+  const { output } = convert(input);
+  assert.equal(output, input);
+});
+
+test('text right below a table does not join the last bullet', () => {
+  const { output, notes } = convert(
+    post('| a | b |', '| - | - |', '| 1 | 2 |', 'Text **after**.'),
+  );
+  assert.equal(output, post('* a: 1', '    * b: 2', '', 'Text *after*.'));
+  assert.ok(notes.some((note) => /blank line after a table/.test(note)));
+});
+
+test('--join-lines joins Japanese lines without a space', () => {
+  const { output } = convert(
+    post(
+      'これは文です。',
+      '次の文です。',
+      'English here.',
+      'More.',
+      '',
+      '* GitHubは',
+      '  便利です',
+    ),
+    ['--join-lines'],
+  );
+  assert.equal(
+    output,
+    post(
+      'これは文です。次の文です。English here. More.',
+      '',
+      '* GitHubは便利です',
+    ),
+  );
+});
+
+test('--join-lines keeps a hard line break', () => {
+  const { output } = convert(post('one  ', 'two\\', 'three', 'four'), [
+    '--join-lines',
+  ]);
+  assert.equal(output, post('one', 'two', 'three four'));
+});
+
+test('mailto links, quotes, thematic breaks, and stars inside words are kept', () => {
+  const { output, status } = convert(
+    post(
+      '[Mail](mailto:a@example.com)',
+      '',
+      '> a **b**',
+      '',
+      '***',
+      '',
+      '2*3*4 and ___x___',
+    ),
+  );
+  assert.equal(status, 0);
+  assert.equal(
+    output,
+    post(
+      '[Mail](mailto:a@example.com)',
+      '',
+      '> a *b*',
+      '',
+      '***',
+      '',
+      '2*3*4 and *_x_*',
+    ),
+  );
+});
+
+test('a quote and a thematic break never join the text around them', () => {
+  const input = post(
+    '> one',
+    '> two',
+    '',
+    '* item',
+    '---',
+    '',
+    '* item',
+    '> quote',
+  );
+  assert.equal(convert(input, ['--join-lines']).output, input);
+});
+
+test('--out refuses a hard link to the input file', () => {
+  const file = join(workDir, 'hard-source.md');
+  const link = join(workDir, 'hard-link.md');
+  writeFileSync(file, '**x**\n');
+  linkSync(file, link);
+  assert.equal(run('', [file, '--out', link]).status, 2);
+  assert.equal(readFileSync(file, 'utf8'), '**x**\n');
 });
