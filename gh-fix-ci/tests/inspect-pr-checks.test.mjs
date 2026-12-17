@@ -9,6 +9,7 @@
 // Output:
 // * node:test results; exits non-zero when a test fails.
 // Version history:
+// * v1.3 - 2026-12-17 - Cover pending checks, a startup failure, a merged pull request, a log that is still pending, a failed login, and a large report through a slow pipe. Expect the `state` field in the `gh pr view` call, which the script now needs. The fake lets a large stdout drain.
 // * v1.2 - 2026-12-08 - Mock the field set that real `gh pr checks --json` returns (`state`, `bucket`, `link`, and `workflow`, never `conclusion` or `detailsUrl`), expect the script to request only real fields, and replace the field-retry test with one that checks a `gh pr checks` error is reported without a retry.
 // * v1.1 - 2026-12-08 - Expect `-R OWNER/REPO` on every `gh run view` call, log the fake's calls, and cover a pull request url from another repository.
 // * v1.0 - 2026-12-07 - Initial release.
@@ -17,8 +18,10 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  closeSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -46,7 +49,8 @@ if (response.stdout !== undefined) {
   process.stdout.write(typeof response.stdout === 'string' ? response.stdout : JSON.stringify(response.stdout));
 }
 if (response.stderr) process.stderr.write(response.stderr);
-process.exit(response.status ?? 0);
+// Let the process end by itself, so a large stdout drains before the exit.
+process.exitCode = response.status ?? 0;
 `;
 
 const roots = [];
@@ -56,7 +60,8 @@ after(() => {
 
 // Run the script inside a fresh git repository, with a fake gh that answers from the given response map.
 // The result carries a `calls` array with the joined arguments of every gh call, in order.
-function runWithFakeGh(responses, args = []) {
+// With `pipe`, stdout goes through a reader that starts late, and `result.file` holds the same output written to a file.
+function runWithFakeGh(responses, args = [], { pipe = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'gh-fix-ci-'));
   roots.push(root);
   const bin = join(root, 'bin');
@@ -76,20 +81,36 @@ function runWithFakeGh(responses, args = []) {
   writeFileSync(responsesPath, JSON.stringify(responses));
   const callsPath = join(root, 'calls.log');
   writeFileSync(callsPath, '');
-  const result = spawnSync(
-    process.execPath,
-    [SCRIPT, '--repo', repo, ...args],
-    {
-      cwd: repo,
-      encoding: 'utf8',
-      env: {
-        ...process.env,
-        FAKE_GH_RESPONSES: responsesPath,
-        FAKE_GH_CALLS: callsPath,
-        PATH: `${bin}${delimiter}${process.env.PATH}`,
-      },
+  const command = [SCRIPT, '--repo', repo, ...args];
+  const options = {
+    cwd: repo,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+    env: {
+      ...process.env,
+      FAKE_GH_RESPONSES: responsesPath,
+      FAKE_GH_CALLS: callsPath,
+      PATH: `${bin}${delimiter}${process.env.PATH}`,
     },
-  );
+  };
+  let result;
+  if (pipe) {
+    result = spawnSync(
+      'sh',
+      ['-c', '"$0" "$@" | (sleep 1; cat)', process.execPath, ...command],
+      options,
+    );
+    const file = join(root, 'report.txt');
+    const fd = openSync(file, 'w');
+    spawnSync(process.execPath, command, {
+      ...options,
+      stdio: ['ignore', fd, 'ignore'],
+    });
+    closeSync(fd);
+    result.file = readFileSync(file, 'utf8');
+  } else {
+    result = spawnSync(process.execPath, command, options);
+  }
   result.calls = readFileSync(callsPath, 'utf8').split('\n').filter(Boolean);
   return result;
 }
@@ -291,7 +312,7 @@ test('a gh pr checks error exits 1 with the gh message and no retry', () => {
 test('resolves the current branch pull request when --pr is omitted', () => {
   const result = runWithFakeGh({
     ...BASE,
-    'pr view --json number': { stdout: { number: 5 } },
+    'pr view --json number,state': { stdout: { number: 5, state: 'OPEN' } },
     [CHECKS]: { stdout: [] },
   });
   assert.equal(result.status, 0, result.stderr);
@@ -355,4 +376,117 @@ test('keeps a GitHub Enterprise host in -R', () => {
   assert.equal(result.status, 1, result.stderr);
   const [failing] = JSON.parse(result.stdout).results;
   assert.equal(failing.status, 'ok', failing.error);
+});
+
+const JOB_LINK = 'https://github.com/o/r/actions/runs/111/job/222';
+
+test('pending checks are never reported as passing', () => {
+  const pending = [
+    check('a', 'PENDING', 'pending', JOB_LINK),
+    check('b', 'QUEUED', 'pending', JOB_LINK),
+    check('c', 'IN_PROGRESS', 'pending', JOB_LINK),
+  ];
+  const all = runWithFakeGh({ ...BASE, [CHECKS]: { stdout: pending } }, [
+    '--pr',
+    '5',
+  ]);
+  assert.equal(all.status, 0, all.stderr);
+  assert.match(
+    all.stdout,
+    /^⚠️ PR #5: no failing checks yet, but 3 of 3 checks are still pending\.\n$/,
+  );
+
+  const failing = {
+    ...BASE,
+    [CHECKS]: {
+      stdout: [...pending, check('d', 'FAILURE', 'fail', JOB_LINK)],
+    },
+  };
+  const text = runWithFakeGh(failing, ['--pr', '5']);
+  assert.equal(text.status, 1);
+  assert.match(text.stdout, /⚠️ 3 more checks are still pending\./);
+  const json = runWithFakeGh(failing, ['--pr', '5', '--json']);
+  assert.equal(JSON.parse(json.stdout).pending, 3);
+});
+
+// gh puts every state that it does not know, such as this one, into the pending bucket.
+test('a startup failure is failing, not pending', () => {
+  const result = runWithFakeGh(
+    {
+      ...BASE,
+      [CHECKS]: {
+        stdout: [check('ci', 'STARTUP_FAILURE', 'pending', JOB_LINK)],
+      },
+    },
+    ['--pr', '5', '--json'],
+  );
+  assert.equal(result.status, 1, result.stderr);
+  const data = JSON.parse(result.stdout);
+  assert.equal(data.pending, 0);
+  assert.equal(data.results.length, 1);
+});
+
+test('a merged pull request of the current branch is not inspected', () => {
+  const result = runWithFakeGh({
+    ...BASE,
+    'pr view --json number,state': { stdout: { number: 5, state: 'MERGED' } },
+    [CHECKS]: { stdout: [] },
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /❌ PR #5 of the current branch is MERGED/);
+  assert.ok(result.calls.every((call) => !call.startsWith('pr checks')));
+});
+
+test('a log of a run that is still in progress is labeled log_pending', () => {
+  const result = runWithFakeGh(
+    {
+      ...BASE,
+      [CHECKS]: { stdout: [check('test', 'FAILURE', 'fail', JOB_LINK)] },
+      'run view --job 222 -R o/r --log': {
+        status: 1,
+        stderr:
+          'job 222 is still in progress; logs will be available when it is complete',
+      },
+    },
+    ['--pr', '5', '--json'],
+  );
+  assert.equal(result.status, 1);
+  const [pending] = JSON.parse(result.stdout).results;
+  assert.equal(pending.status, 'log_pending');
+  assert.match(pending.note, /still in progress/);
+  // The log of the whole run would mix in the failures of other jobs.
+  assert.ok(!result.calls.includes('run view 111 -R o/r --log'));
+});
+
+test('a gh that is not signed in exits 1 before any other call', () => {
+  const result = runWithFakeGh(
+    { 'auth status': { status: 1, stderr: 'You are not logged in' } },
+    ['--pr', '5'],
+  );
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /❌ You are not logged in/);
+  assert.deepEqual(result.calls, ['auth status']);
+});
+
+test('a large report reaches a slow reader in full', () => {
+  const log = Array.from(
+    { length: 200 },
+    (_, i) => `line ${i} ${'x'.repeat(400)} error`,
+  ).join('\n');
+  const result = runWithFakeGh(
+    {
+      ...BASE,
+      'run view --job 222 -R o/r --log': { stdout: log },
+      [CHECKS]: {
+        stdout: ['a', 'b', 'c'].map((name) =>
+          check(name, 'FAILURE', 'fail', JOB_LINK),
+        ),
+      },
+    },
+    ['--pr', '5', '--json'],
+    { pipe: true },
+  );
+  assert.ok(result.file.length > 128 * 1024);
+  assert.equal(result.stdout.length, result.file.length);
+  assert.equal(JSON.parse(result.stdout).results.length, 3);
 });
