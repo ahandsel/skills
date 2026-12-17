@@ -3,9 +3,15 @@
 // extract-branch-notes.mjs notes
 // General notes:
 // * Purpose: For a single branch, write the unique commits (relative to a base
-//   branch) as a `unique-commits.patch` file and a populated `summary.md`
-//   scaffold into an audit folder. Used by the audit-gh-branches skill to
-//   capture branch content before a branch is retired.
+//   branch) as a `unique-commits.bundle` file, a `unique-commits.patch` file,
+//   and a populated `summary.md` scaffold into an audit folder. Used by the
+//   audit-gh-branches skill to capture branch content before a branch is retired.
+// * The bundle is the complete copy: it holds the commits themselves, with merge
+//   edits, binary files, and the original bytes. summary.md holds the commands
+//   that restore it. The patch is for reading: it shows merge edits too, but it
+//   only names a binary file. Git LFS files are pointers in both.
+// * A bundle needs a ref, so a bare commit hash is refused; create a branch first.
+// * Builds both files in a temporary folder first, so a failed run writes nothing.
 // * Read-only against git: never deletes, rebases, pushes, or modifies any
 //   branch.
 // * Extracts every commit that a copy of the branch has and the base does not.
@@ -44,7 +50,10 @@
 //   --force               Overwrite this branch's existing summary.md and patch.
 //   --help, -h            Show this message.
 // Output:
-// * <output-dir>/<branch-folder>/unique-commits.patch  - full git log -p
+// * <output-dir>/<branch-folder>/unique-commits.bundle - git bundle of the
+//   unique commits of the extracted copies. Restoring it needs a repository
+//   that has the base commits.
+// * <output-dir>/<branch-folder>/unique-commits.patch  - git log -p, as raw bytes,
 //   of the unique commits of the extracted copies, in chronological
 //   (--reverse) order.
 // * <output-dir>/<branch-folder>/summary.md            - markdown scaffold
@@ -55,6 +64,11 @@
 //   3 refused overwrite (the folder already holds this branch's notes and
 //   --force was not passed, or it holds another branch's notes).
 // Version history:
+// * v1.3 - 2026-12-17 - Save a git bundle beside the patch, because the patch lost merge edits,
+//   binary files, and bytes that are not UTF-8. Show merge edits in the patch and in the file list,
+//   and write the patch as raw bytes. Never mark a branch as a deletion candidate while a merge
+//   commit on it holds an edit that the base lacks. Accept a patch of any size. Exit 1 on every git
+//   failure, as documented.
 // * v1.2 - 2026-12-08 - Extract the copy that is ahead, or both copies when the local and remote
 //   copies have diverged, instead of always the local copy. Add `--stale-days`, label a branch
 //   that was never pushed "Local only", and mark a branch whose touched files all match the base
@@ -66,22 +80,45 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+// Node's default spawn buffer is 1 MB, which one large lockfile overflows with ENOBUFS.
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
+
+const BUNDLE_NAME = 'unique-commits.bundle';
+const PATCH_NAME = 'unique-commits.patch';
 
 function printUsage() {
   console.log(`Usage: node extract-branch-notes.mjs <branch> --output-dir <dir> [options]
 
 Extract the unique commits of <branch> against a base branch and write
-\`unique-commits.patch\` and a populated \`summary.md\` scaffold under
-<output-dir>/<branch-folder>/. The folder name replaces "/" with "-"; a name
-that collides with another branch's folder gets a "-<hash>" suffix.
+\`unique-commits.bundle\`, \`unique-commits.patch\`, and a populated
+\`summary.md\` scaffold under <output-dir>/<branch-folder>/. The bundle is the
+complete copy, and summary.md holds the commands that restore it. The patch is
+for reading, and it only names a binary file.
+
+The folder name replaces "/" with "-"; a name that collides with another
+branch's folder gets a "-<hash>" suffix.
 
 When the branch has a local and a remote copy, the copy that is ahead is
 extracted, or both copies when they have diverged.
 
 Arguments:
   <branch>              Branch name (without remote prefix), e.g. feature-x.
+                        A tag works too. A bare commit hash does not, because a
+                        bundle needs a ref.
 
 Options:
   --output-dir <dir>    Audit folder root (e.g. notes/2026-06-16-branch-audit).
@@ -111,7 +148,10 @@ function fail(code, message) {
 }
 
 function git(args) {
-  const r = spawnSync('git', args, { encoding: 'utf8' });
+  const r = spawnSync('git', args, {
+    encoding: 'utf8',
+    maxBuffer: GIT_MAX_BUFFER,
+  });
   if (r.error) fail(1, `Failed to run git: ${r.error.message}`);
   return r;
 }
@@ -119,10 +159,7 @@ function git(args) {
 function gitOk(args) {
   const r = git(args);
   if (r.status !== 0) {
-    fail(
-      r.status || 1,
-      `git ${args.join(' ')} failed:\n${(r.stderr || '').trim()}`,
-    );
+    fail(1, `git ${args.join(' ')} failed:\n${(r.stderr || '').trim()}`);
   }
   return r.stdout || '';
 }
@@ -247,14 +284,22 @@ function resolveBranchCopies(branch, remote) {
   }
   if (local || onRemote)
     return { local, onRemote, relation: null, refs: [local ?? onRemote] };
-  // Any other revision, such as a commit hash, is extracted as given.
-  if (refExists(branch))
+  // Any other ref, such as a tag, is extracted as given. A bare commit has no name, and git
+  // cannot put a commit without a name into a bundle.
+  if (refExists(branch)) {
+    const full = gitOk(['rev-parse', '--symbolic-full-name', branch]).trim();
+    if (!full || full === 'HEAD')
+      fail(
+        1,
+        `"${branch}" is a commit without a branch or tag name, and the bundle needs one. Create a branch at it first, with git branch <name> ${branch}, and extract that branch.`,
+      );
     return {
       local: null,
       onRemote: null,
       relation: null,
-      refs: [{ name: branch, full: branch }],
+      refs: [{ name: branch, full }],
     };
+  }
   fail(1, `Branch not found locally or on ${remote}: "${branch}".`);
 }
 
@@ -278,14 +323,14 @@ function listAllBranchNames(remote) {
   const prefix = `${remote}/`;
   const local = gitOk([
     'for-each-ref',
-    '--format=%(refname:short)',
+    '--format=%(refname:lstrip=2)',
     'refs/heads/',
   ])
     .split('\n')
     .filter(Boolean);
   const remoteNames = gitOk([
     'for-each-ref',
-    '--format=%(refname:short)',
+    '--format=%(refname:lstrip=2)',
     `refs/remotes/${remote}/`,
   ])
     .split('\n')
@@ -322,7 +367,9 @@ function folderOwner(dir) {
     const first = readFileSync(summaryPath, 'utf8').split('\n', 1)[0];
     return first.startsWith('# ') ? first.slice(2) : UNKNOWN_OWNER;
   }
-  return existsSync(join(dir, 'unique-commits.patch')) ? UNKNOWN_OWNER : null;
+  return [PATCH_NAME, BUNDLE_NAME].some((name) => existsSync(join(dir, name)))
+    ? UNKNOWN_OWNER
+    : null;
 }
 
 // Choose the folder for this branch, and refuse (exit 3) before any write when
@@ -374,16 +421,31 @@ function listUniqueCommits(baseRef, refs) {
     });
 }
 
+// The option that shows what a merge commit changed by itself, such as a
+// conflict resolution. Plain `git log -p` prints nothing for a merge commit.
+// It is passed only when the range has a merge, because it needs Git 2.35 or
+// later, and an older git then fails instead of leaving the edits out.
+function mergeDiffArgs(baseRef, refs) {
+  const merges = gitOk([
+    'rev-list',
+    '--merges',
+    '--max-count=1',
+    ...rangeArgs(baseRef, refs),
+  ]);
+  return merges.trim() ? ['--remerge-diff'] : [];
+}
+
 function listChangedFiles(baseRef, refs) {
-  // numstat: <added>\t<deleted>\t<path>
+  // numstat: <added>\t<deleted>\t<path>, with - for both counts of a binary file
   const out = gitOk([
     'log',
     '--reverse',
     '--pretty=format:',
     '--numstat',
+    ...mergeDiffArgs(baseRef, refs),
     ...rangeArgs(baseRef, refs),
   ]);
-  const totals = new Map(); // path -> { added, deleted }
+  const totals = new Map(); // path -> { added, deleted, binary }
   for (const line of out.split('\n')) {
     if (!line.trim()) continue;
     const [addedRaw, deletedRaw, ...pathParts] = line.split('\t');
@@ -391,7 +453,8 @@ function listChangedFiles(baseRef, refs) {
     if (!path) continue;
     const added = addedRaw === '-' ? 0 : Number(addedRaw) || 0;
     const deleted = deletedRaw === '-' ? 0 : Number(deletedRaw) || 0;
-    const cur = totals.get(path) || { added: 0, deleted: 0 };
+    const cur = totals.get(path) || { added: 0, deleted: 0, binary: false };
+    if (addedRaw === '-') cur.binary = true;
     cur.added += added;
     cur.deleted += deleted;
     totals.set(path, cur);
@@ -456,6 +519,74 @@ function filesMatchBase(baseRef, branchRef) {
   return !diff.stdout.split('\0').some((path) => paths.has(path));
 }
 
+// The merge commits whose own edits the base does not have. `git cherry` and
+// `git log --name-only` both skip merge commits, so an edit made while merging,
+// such as a conflict resolution, is invisible to the two checks above.
+// collect-branches.mjs applies the same rule.
+// Each result is { commit, files }, where files are the edited paths that differ
+// from the base. files is null when this git cannot show merge edits
+// (`--remerge-diff` needs Git 2.35 or later), so such a merge is never assumed
+// to be on the base.
+function unlandedMergeEdits(baseRef, ref) {
+  const range = `${baseRef}..${ref}`;
+  const merges = gitOk(['log', '--merges', '--format=%H %P', range])
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => line.split(' '));
+  if (merges.length === 0) return [];
+  const unknown = merges.map(([commit]) => ({ commit, files: null }));
+  const shown = gitTry([
+    'log',
+    '--merges',
+    '--remerge-diff',
+    '--name-only',
+    '--no-renames',
+    '-z',
+    '--format=%x1e%H',
+    range,
+  ]);
+  const diff = gitTry([
+    'diff',
+    '--name-only',
+    '--no-renames',
+    '-z',
+    baseRef,
+    ref,
+  ]);
+  if (!shown.ok || !diff.ok) return unknown;
+  const differs = new Set(diff.stdout.split('\0').filter(Boolean));
+  const edited = new Map();
+  for (const entry of shown.stdout.split('\x1e').slice(1)) {
+    const [commit, ...paths] = entry.split('\0');
+    edited.set(
+      commit,
+      paths.map((path) => path.replace(/^\n/, '')),
+    );
+  }
+  for (const [commit, ...parents] of merges) {
+    if (parents.length <= 2) continue;
+    // Git has no remerge diff for an octopus merge, so take the paths that
+    // differ from every parent.
+    const combined = gitTry([
+      'diff-tree',
+      '-r',
+      '--no-commit-id',
+      '--cc',
+      '--name-only',
+      '-z',
+      commit,
+    ]);
+    if (!combined.ok) return unknown;
+    edited.set(commit, combined.stdout.split('\0'));
+  }
+  return merges
+    .map(([commit]) => ({
+      commit,
+      files: (edited.get(commit) ?? []).filter((path) => differs.has(path)),
+    }))
+    .filter((merge) => merge.files.length > 0);
+}
+
 function tipDate(branchRef) {
   const r = gitTry(['log', '-1', '--format=%cs', branchRef, '--']);
   return r.ok ? r.stdout.trim() || null : null;
@@ -495,6 +626,7 @@ function classify({
   cherryUnique,
   cherryDuplicated,
   matchesBase,
+  mergeEdits,
   staleCutoffDate,
 }) {
   if (merged || ahead === 0) {
@@ -505,7 +637,7 @@ function classify({
         : 'Safe to delete (no commits ahead)',
     };
   }
-  if (cherryUnique === 0 && cherryDuplicated > 0) {
+  if (cherryUnique === 0 && cherryDuplicated > 0 && mergeEdits.length === 0) {
     return {
       disposition: 'deletion-candidate',
       label: 'Deletion candidate (all commits patch-equivalent in base)',
@@ -542,7 +674,12 @@ function inspectRef(baseRef, ref, staleCutoffDate) {
   const { ahead, behind } = aheadBehind(baseRef, ref.full);
   const merged = isMerged(baseRef, ref.full);
   const cherry = cherryStats(baseRef, ref.full);
-  const matchesBase = !merged && ahead > 0 && filesMatchBase(baseRef, ref.full);
+  const mergeEdits = merged ? [] : unlandedMergeEdits(baseRef, ref.full);
+  const matchesBase =
+    !merged &&
+    ahead > 0 &&
+    mergeEdits.length === 0 &&
+    filesMatchBase(baseRef, ref.full);
   const cls = classify({
     merged,
     ahead,
@@ -551,9 +688,10 @@ function inspectRef(baseRef, ref, staleCutoffDate) {
     cherryUnique: cherry.unique,
     cherryDuplicated: cherry.duplicated,
     matchesBase,
+    mergeEdits,
     staleCutoffDate,
   });
-  return { ref, ahead, behind, merged, cherry, ...cls };
+  return { ref, ahead, behind, merged, cherry, mergeEdits, ...cls };
 }
 
 const RELATION_NOTE = {
@@ -561,6 +699,26 @@ const RELATION_NOTE = {
   'remote-ahead': 'the remote copy is ahead of the local copy',
   'local-ahead': 'the local copy is ahead of the remote copy',
 };
+
+// Quote a value for a POSIX shell, leaving a plain word unquoted.
+function shellArg(value) {
+  return /^[A-Za-z0-9_./:=@+-]+$/.test(value)
+    ? value
+    : `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+// One `git fetch` from the bundle per extracted copy. The bundle stores each tip
+// under its full ref name. When both copies are in it, the remote copy gets its
+// own branch name, so that neither overwrites the other. A tag stays a tag.
+function restoreCommands(branch, refs, bundlePath) {
+  return refs.map((ref, index) => {
+    const name = index === 0 ? branch : `${branch}-remote-copy`;
+    const target = ref.full.startsWith('refs/tags/')
+      ? ref.full
+      : `refs/heads/${name}`;
+    return `git fetch ${shellArg(bundlePath)} ${shellArg(`${ref.full}:${target}`)}`;
+  });
+}
 
 function buildSummaryMarkdown({
   branch,
@@ -571,6 +729,7 @@ function buildSummaryMarkdown({
   commits,
   files,
   location,
+  bundlePath,
 }) {
   const lastCommit = commits[commits.length - 1] || null;
   const pick = stats.reduce((a, b) =>
@@ -609,6 +768,20 @@ function buildSummaryMarkdown({
       `* **Unique commits vs ${baseBranch}:** ${commits.length} across both copies (\`git cherry\`: ${stats.map((s) => `${code(s.ref.name)} +${s.cherry.unique} / -${s.cherry.duplicated}`).join('; ')})`,
     );
   }
+  const mergeEdits = [
+    ...new Map(
+      stats.flatMap((s) => s.mergeEdits).map((m) => [m.commit, m]),
+    ).values(),
+  ];
+  if (mergeEdits.length > 0) {
+    const named = mergeEdits.map(
+      (m) =>
+        `${code(m.commit.slice(0, 8))} (${m.files ? m.files.map(code).join(', ') : 'not checked'})`,
+    );
+    lines.push(
+      `* **Merge commits with edits that ${baseBranch} lacks:** ${named.join('; ')}`,
+    );
+  }
   lines.push('');
   lines.push('## What the unique work does');
   lines.push('');
@@ -633,7 +806,11 @@ function buildSummaryMarkdown({
   } else {
     const top = files.slice(0, 20);
     for (const f of top) {
-      lines.push(`* \`${f.path}\` (+${f.added} / -${f.deleted})`);
+      lines.push(
+        f.binary
+          ? `* \`${f.path}\` (binary, only in the bundle)`
+          : `* \`${f.path}\` (+${f.added} / -${f.deleted})`,
+      );
     }
     if (files.length > top.length) {
       lines.push(
@@ -642,9 +819,51 @@ function buildSummaryMarkdown({
     }
   }
   lines.push('');
-  lines.push('Full diff: [`unique-commits.patch`](./unique-commits.patch).');
+  lines.push('Diff to read: [`unique-commits.patch`](./unique-commits.patch).');
+  lines.push('');
+  lines.push('## Restore');
+  lines.push('');
+  lines.push(
+    `[\`${BUNDLE_NAME}\`](./${BUNDLE_NAME}) holds the commits themselves, with merge edits, binary files, and the original bytes.`,
+  );
+  lines.push(
+    `To bring them back after the branch is deleted, run this in a repository that has the commits of \`${baseRef}\`:`,
+  );
+  lines.push('');
+  lines.push('```bash');
+  lines.push(
+    ...restoreCommands(
+      branch,
+      stats.map((s) => s.ref),
+      bundlePath,
+    ),
+  );
+  lines.push('```');
   lines.push('');
   return lines.join('\n');
+}
+
+// Let git write the patch straight to the file. That keeps bytes that are not
+// UTF-8, and it has no size limit.
+function writePatch(path, baseRef, refs) {
+  const args = [
+    'log',
+    '-p',
+    '--reverse',
+    '--no-color',
+    '--no-textconv',
+    ...mergeDiffArgs(baseRef, refs),
+    ...rangeArgs(baseRef, refs),
+  ];
+  const fd = openSync(path, 'w');
+  const r = spawnSync('git', args, {
+    stdio: ['ignore', fd, 'pipe'],
+    encoding: 'utf8',
+  });
+  closeSync(fd);
+  if (r.error) fail(1, `Failed to run git: ${r.error.message}`);
+  if (r.status !== 0)
+    fail(1, `git ${args.join(' ')} failed:\n${(r.stderr || '').trim()}`);
 }
 
 function computeStaleCutoff(days) {
@@ -678,12 +897,19 @@ function main() {
 
   // Check that the folder is free before writing anything.
   const branchDir = chooseBranchDir(opts);
-  const patchBody = gitOk([
-    'log',
-    '-p',
-    '--reverse',
-    ...rangeArgs(baseRef, copies.refs),
+  // Build both files outside the audit folder, so that a git failure leaves no half-written notes.
+  const work = mkdtempSync(join(tmpdir(), 'extract-branch-notes-'));
+  process.on('exit', () => rmSync(work, { recursive: true, force: true }));
+  gitOk([
+    'bundle',
+    'create',
+    '--quiet',
+    join(work, BUNDLE_NAME),
+    ...copies.refs.map((r) => r.full),
+    '--not',
+    baseRef,
   ]);
+  writePatch(join(work, PATCH_NAME), baseRef, copies.refs);
   const summary = buildSummaryMarkdown({
     branch: opts.branch,
     copies,
@@ -693,13 +919,15 @@ function main() {
     commits,
     files,
     location,
+    bundlePath: join(branchDir, BUNDLE_NAME),
   });
   mkdirSync(branchDir, { recursive: true });
-  writeFileSync(join(branchDir, 'unique-commits.patch'), patchBody);
+  for (const name of [BUNDLE_NAME, PATCH_NAME])
+    copyFileSync(join(work, name), join(branchDir, name));
   writeFileSync(join(branchDir, 'summary.md'), summary);
 
   console.error(
-    `✅ Extracted ${commits.length} commit(s) from ${refNames} into ${branchDir}/ (patch + summary.md scaffold).`,
+    `✅ Extracted ${commits.length} commit(s) from ${refNames} into ${branchDir}/ (bundle, patch, and summary.md scaffold).`,
   );
 }
 

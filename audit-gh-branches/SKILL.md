@@ -39,6 +39,7 @@ For any branch carrying work that exists nowhere else, extract that unique conte
 
 * Run from the root of a git repository.
 * `git` on the `PATH` with read access to the target remote.
+  Extracting a branch that has merge commits needs Git 2.35 or later, and fails with an older one instead of leaving merge edits out.
 * Node.js 24+ for running the helpers.
 
 
@@ -78,7 +79,7 @@ node <skill-dir>/scripts/collect-branches.mjs --no-fetch
    If `main` is missing, ask the user which branch to use before continuing.
 2. **Collect branch data.**
    Run `collect-branches.mjs`.
-   The helper runs `git fetch --all --no-prune` first, lists the remote-tracking refs whose branch is gone from the remote without deleting them, and then returns the per-branch metadata (location, last commit, ahead/behind, merged status, cherry duplication, whether the touched files match the base, and a proposed classification).
+   The helper runs `git fetch --all --no-prune` first, lists the remote-tracking refs whose branch is gone from the remote without deleting them, and then returns the per-branch metadata (location, last commit, ahead/behind, merged status, cherry duplication, whether the touched files match the base, edits that exist only in merge commits, and a proposed classification).
    Report each branch with `remoteGone: true` as gone from the remote, and each branch with a `localAheadOfRemote` count above 0 as having unpushed local commits.
 3. **Decide and refine classifications.**
    The helper's `disposition` is a deterministic first pass from the criteria below.
@@ -89,7 +90,7 @@ node <skill-dir>/scripts/collect-branches.mjs --no-fetch
    A squash merge of several commits lands in needs-rebase when the base changed its files after the merge, and rebasing it would replay work that already landed.
 5. **Extract unique work.**
    For each branch classified `ice` or `deletion-candidate` (and any `safe-to-delete` branch whose unique commits are at risk), run `extract-branch-notes.mjs`.
-   The helper writes `summary.md` (populated scaffold) and `unique-commits.patch` into the audit folder.
+   The helper writes `summary.md` (populated scaffold), `unique-commits.patch`, and `unique-commits.bundle` into the audit folder.
 6. **Write the report.**
    Compose `branch-audit.md` in the audit folder, following the report structure below.
    Source the table directly from the helper output to avoid transcription errors.
@@ -105,6 +106,7 @@ For a branch with both a local and a remote copy, the helper classifies each cop
   Suggest deletion (conservative; never delete automatically).
 * **`deletion-candidate`** - Not merged by a normal merge, but its work looks landed: `git cherry` finds every commit patch-equivalent on the base, or every file that its commits touched matches the base (`filesMatchBase: true`).
   Flag for review; do not suggest automatic deletion.
+  A branch is never a deletion candidate while one of its merge commits holds an edit that the base does not have (see `mergeEdits` below).
   Sub-case of "Safe to delete" in the report breakdown.
 * **`needs-rebase`** - Has unique unmerged commits and is behind the base, so it must be updated before it can merge cleanly.
   This check comes before staleness, so a stale branch that is behind the base lands here.
@@ -116,6 +118,11 @@ A squash merge of several commits leaves every branch commit marked `+`, because
 The file comparison catches such a squash merge only while the base has not changed those files since the merge.
 Otherwise the branch lands in needs-rebase, which is why step 4 of the workflow checks those branches with the `audit-gh-branch-deletion` skill before any rebase.
 
+Both checks skip merge commits, so the helper looks at them separately.
+When a merge commit holds an edit of its own, such as a conflict resolution, and the base does not have it, the helper lists that merge in `mergeEdits` and names it in the reason.
+A rebase drops such an edit, so suggest a merge for that branch instead of a rebase.
+Git 2.35 or later can show these edits; with an older Git, `mergeEdits` lists every merge commit with `files: null`, and the branch is not a deletion candidate either.
+
 
 ## Notes output
 
@@ -124,8 +131,24 @@ Write all notes to the filesystem using this structure, where `<YYYY-MM-DD>` is 
 * Audit folder: `notes/<YYYY-MM-DD>-branch-audit/`.
 * Main report: `notes/<YYYY-MM-DD>-branch-audit/branch-audit.md`.
 * Per-branch extracted content: `notes/<YYYY-MM-DD>-branch-audit/<sanitized-branch>/`, with at least:
-  * `summary.md` - what the unique work does, key commit hashes, files of interest, link to the patch.
-  * `unique-commits.patch` - `git log -p` of the unique commits in chronological order.
+  * `summary.md` - what the unique work does, key commit hashes, files of interest, link to the patch, and the commands that restore the branch.
+  * `unique-commits.patch` - `git log -p` of the unique commits in chronological order, for reading.
+  * `unique-commits.bundle` - the unique commits themselves, for restoring.
+
+The patch shows the edits made in merge commits, but it only names a binary file.
+The bundle is the complete copy, so keep it with the notes, and never delete a branch when only its patch was saved.
+To restore a branch, run the command from the `Restore` section of its `summary.md` in a repository that has the base commits:
+
+```bash
+# List what the bundle holds.
+git bundle list-heads notes/<YYYY-MM-DD>-branch-audit/<sanitized-branch>/unique-commits.bundle
+
+# Bring the branch back under its own name.
+git fetch notes/<YYYY-MM-DD>-branch-audit/<sanitized-branch>/unique-commits.bundle refs/heads/BRANCH_NAME:refs/heads/BRANCH_NAME
+```
+
+For a branch that existed only on the remote, the bundle holds `refs/remotes/<remote>/BRANCH_NAME` instead, and `summary.md` has the right command.
+Git stores a Git LFS file as a small pointer, so the bundle does not hold its content.
 
 `extract-branch-notes.mjs` sanitizes branch names by replacing `/` with `-` and reports the folder it used.
 When two branch names map to the same folder (for example `fix/login` and `fix-login`, or names that differ only in case), the plain folder goes to the first such name that has no `/`, and every other one gets a `-<8-character hash>` suffix.
@@ -152,7 +175,7 @@ Behavior:
 
 * Runs `git fetch --all --no-prune` first, then lists the gone remote-tracking refs with a dry-run `git fetch --prune --dry-run --porcelain` that deletes nothing (both skippable with `--no-fetch`).
 * Enumerates local refs and remote refs on the chosen remote (default `origin`).
-* For each branch computes: `lastDate`, `lastAuthor`, `ahead`, `behind`, `merged`, `cherryUnique`, `cherryDuplicated`, `filesMatchBase`, `location` (`local`, `remote`, `local-and-remote`, or `local-only-remote-gone`), `remoteGone`, `sanitized`, and a proposed `disposition` plus `reason`.
+* For each branch computes: `lastDate`, `lastAuthor`, `ahead`, `behind`, `merged`, `cherryUnique`, `cherryDuplicated`, `filesMatchBase`, `mergeEdits`, `location` (`local`, `remote`, `local-and-remote`, or `local-only-remote-gone`), `remoteGone`, `sanitized`, and a proposed `disposition` plus `reason`.
 * For a branch with both copies, also reports `localAheadOfRemote`, `remoteAheadOfLocal`, `localDisposition`, and `remoteDisposition`.
 * Emits JSON (default) or a Markdown summary table (`--format markdown`), which labels a branch with no remote copy "Local only".
 * Exits `0` on success, `1` on git failure, `2` on invalid arguments, including an option value that starts with `-`.
@@ -160,14 +183,17 @@ Behavior:
 
 ### scripts/extract-branch-notes.mjs
 
-For one branch, extracts the unique commits as a patch and writes a populated `summary.md` scaffold.
+For one branch, extracts the unique commits as a bundle and a patch, and writes a populated `summary.md` scaffold.
 
 Behavior:
 
 * Extracts every commit that a copy of the branch has and the base does not.
   With a local and a remote copy, it uses the copy that is ahead, or both copies when they have diverged, so the notes never miss commits that only one copy has.
-* Writes `<output-dir>/<sanitized-branch>/unique-commits.patch` (full `git log -p` in chronological order).
-* Writes `<output-dir>/<sanitized-branch>/summary.md` pre-filled with the branch's metadata (disposition, the copies it extracted, location, last commit, ahead/behind, unique commit list, files of interest).
+* Writes `<output-dir>/<sanitized-branch>/unique-commits.bundle` (a `git bundle` of those commits) and `unique-commits.patch` (`git log -p` in chronological order, with merge edits and the original bytes).
+  It builds both in a temporary folder first, so a git failure leaves no half-written notes.
+* Needs a branch or tag name, because a bundle cannot hold a bare commit hash.
+  For a commit without a name, it exits `1` and says how to create a branch at it.
+* Writes `<output-dir>/<sanitized-branch>/summary.md` pre-filled with the branch's metadata (disposition, the copies it extracted, location, last commit, ahead/behind, unique commit list, files of interest, merge commits with edits that the base lacks, and the restore commands).
   The disposition and location follow the same rules and labels as `collect-branches.mjs`, and `--stale-days` sets the same cutoff (default 60).
 * Checks that the folder is free before it writes anything.
   It refuses to overwrite this branch's existing notes unless `--force` is passed, and it never overwrites a folder whose `summary.md` belongs to another branch, even with `--force`; it uses the hashed folder name instead.
