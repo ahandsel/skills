@@ -2,7 +2,7 @@
 // Exercise the sync CLI against disposable local remotes, including the push commands it recommends.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync } from 'node:fs';
 import { after, test } from 'node:test';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -449,3 +449,101 @@ for (const args of [
     assert.equal(revParse(local), before);
   });
 }
+
+for (const [label, args] of [
+  ['--verify reports the branch as behind', ['--verify']],
+  ['the rebase includes the newest main', []],
+  ['the merge includes the newest main', ['--strategy', 'merge']],
+]) {
+  test(`with a refspec that does not cover main, ${label}`, () => {
+    const { seed, local } = fixture();
+    git(
+      local,
+      'config',
+      'remote.origin.fetch',
+      '+refs/heads/feature:refs/remotes/origin/feature',
+    );
+    const main = advance(seed, 'main', 'main.md');
+    const output = sync(local, args);
+    assert.equal(revParse(local, 'refs/remotes/origin/main'), main);
+    if (args[0] === '--verify') {
+      assert.match(output, /Behind base: 1 commit\(s\)/);
+      assert.match(output, /Recommendation: sync recommended \(rebase\)/);
+    } else {
+      assert.equal(git(local, 'show', 'HEAD:main.md'), 'main.md\n');
+    }
+  });
+}
+
+test('--verify recommends a merge for a branch that the rebase refuses, and that command runs', () => {
+  const { seed, local } = fixture();
+  git(local, 'switch', '-q', '-c', 'side', 'origin/main');
+  writeFiles(local, { 'side.md': 'side\n' });
+  commit(local, 'side');
+  git(local, 'switch', '-q', 'feature');
+  git(local, 'merge', '-q', '--no-edit', 'side');
+  const current = sync(local, ['--verify']);
+  assert.match(current, /Recommendation: up to date/);
+
+  advance(seed, 'main', 'main.md');
+  const output = sync(local, ['--verify', '--strategy', 'rebase']);
+  assert.match(output, /Recommendation: sync recommended \(merge\)/);
+  assert.match(output, /1 merge commit\(s\)/);
+  const lines = nextCommands(output);
+  assert.match(lines[0], /--strategy merge$/);
+  assert.doesNotMatch(lines[0], /--verify|rebase/);
+  const result = paste(local, lines);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(git(local, 'show', 'HEAD:main.md'), 'main.md\n');
+});
+
+test('--verify fails on a branch without commits instead of calling it up to date', () => {
+  const { local } = fixture();
+  git(local, 'switch', '-q', '--orphan', 'empty');
+  const { status, output } = attempt(local, ['--verify']);
+  assert.notEqual(status, 0, output);
+  assert.match(output, /❌ git rev-list .* failed/);
+  assert.doesNotMatch(output, /up to date/);
+});
+
+test('the dirty-tree advice restores its own stash when another worktree stashes during the sync', () => {
+  const { seed, local } = fixture();
+  advance(seed, 'main', 'main.md');
+  const other = join(makeFixtureDir(), 'other');
+  git(local, 'worktree', 'add', '-q', '-b', 'other', other, 'origin/main');
+  writeFiles(other, { 'base.md': 'work of another session\n' });
+  // The rebase runs this hook after the advice has stashed, as another session could at that moment.
+  const hooks = makeFixtureDir({
+    'pre-rebase': `#!/bin/sh\nunset $(git rev-parse --local-env-vars)\ncd '${other}' && git stash push -q -m 'other session'\n`,
+  });
+  chmodSync(join(hooks, 'pre-rebase'), 0o755);
+  git(local, 'config', 'core.hooksPath', hooks);
+  writeFiles(local, { 'feature.md': 'my edit\n' });
+  const { status, output } = attempt(local);
+  assert.equal(status, 1, output);
+  const result = paste(local, nextCommands(output));
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(git(local, 'show', 'HEAD:main.md'), 'main.md\n');
+  assert.equal(readFileSync(join(local, 'feature.md'), 'utf8'), 'my edit\n');
+  assert.equal(git(local, 'status', '--porcelain'), ' M feature.md\n');
+  assert.equal(
+    git(local, 'stash', 'list', '--format=%gs'),
+    'On other: other session\n',
+  );
+});
+
+test('the dirty-tree advice pops nothing when its own stash entry is gone', () => {
+  const { local } = fixture();
+  writeFiles(local, { 'feature.md': 'older edit\n' });
+  git(local, 'stash', 'push', '-q', '-m', 'older entry');
+  writeFiles(local, { 'feature.md': 'my edit\n' });
+  const { output } = attempt(local);
+  const pop = output.match(/then run (git stash pop .*?)\. Committing/);
+  assert.ok(pop, output);
+  const result = paste(local, [pop[1]]);
+  assert.notEqual(result.status, 0, result.stdout);
+  assert.equal(
+    git(local, 'stash', 'list', '--format=%gs'),
+    'On feature: older entry\n',
+  );
+});

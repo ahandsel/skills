@@ -10,10 +10,13 @@
 // * Refuses to run while a rebase or merge is already in progress, and names the step that continues or aborts it instead.
 // * Refuses to rebase a branch that has merge commits the base branch does not have, because a rebase flattens them and drops any edit made while merging.
 //   It checks after fetching the base branch and before the rebase, and names the rerun with --strategy merge instead.
+//   --verify recommends the merge strategy for such a branch.
 // * A flag that takes a value refuses a missing value or one that starts with -, so --remote --verify is an argument error.
 // * Fetches the base branch from the remote first, then rebases or merges onto the remote-tracking ref (e.g. origin/main), and exits on the first git failure.
 //   A rebase or merge that stops mid-way leaves git's conflict state for manual resolution.
 //   A failure before that state exists leaves no conflict in progress.
+// * The fetch names the remote-tracking ref that it updates, so a clone that tracks only some branches still compares with the newest base.
+// * The dirty-tree advice gives the stash a unique name and pops the entry with that name, because all worktrees of a repository share one stash list.
 // * With --verify, runs a read-only assessment instead: it fetches the base branch, reports the ahead and behind commit counts, previews conflicts, and prints a recommendation.
 //   When the branch is not behind the base, it also fetches the configured upstream that has the branch's own name, to choose the push advice.
 //   Those fetches update fetched objects and remote-tracking refs only, and verify never rebases, merges, or changes the branch or working tree.
@@ -52,6 +55,10 @@
 //   or merge already in progress, or merge commits with the rebase strategy),
 //   2 invalid arguments, or the failing git command's exit code.
 // Version history:
+// * v1.10 - 2026-12-17 - Update the remote-tracking ref of the base branch by name in every fetch, because a clone with a narrow refspec kept a stale one and reported the branch as up to date.
+//   Stop --verify when the commits cannot be counted, instead of reporting 0 commits behind.
+//   Recommend the merge strategy in --verify for a branch that the rebase would refuse.
+//   Name the stash in the dirty-tree advice, so the pop never takes an entry that another worktree added during the sync.
 // * v1.9 - 2026-12-08 - Refuse to rebase a branch that has merge commits the base branch does not have, and name the rerun with --strategy merge, because a rebase dropped edits made while merging.
 //   Check for a rebase or merge in progress first, and print its continue and abort steps instead of advice that git refuses or that discards the merge state.
 //   Reject a flag-like value for --base-branch, --remote, and --strategy with exit 2.
@@ -96,7 +103,9 @@ Options:
   --base-branch <name>  Base branch to sync from. Defaults to main.
   --remote <name>       Remote to fetch from. Defaults to origin.
   --strategy <mode>     Update strategy: rebase or merge. Defaults to rebase.
-                        In --verify mode this selects the recommended strategy.
+                        In --verify mode this selects the recommended strategy,
+                        except that merge is recommended when the rebase would
+                        be refused because of merge commits.
   --allow-dirty         Allow updating even if the working tree has local
                         changes. Ignored in --verify mode.
   --verify              Read-only assessment. Fetch the base branch, then report
@@ -237,12 +246,16 @@ function isWorktreeClean() {
 }
 
 // One chained line, so the pop runs only when the stash and the sync both succeed.
+// All worktrees share one stash list, so another session can add an entry on top during the sync, and a bare git stash pop would take that one.
+// The pop finds this entry by its unique message instead, and fails when there is none.
 function dirtyTreeStep() {
+  const tag = `gh-sync-with-main-${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}`;
+  const pop = `git stash pop "$(git stash list --format='%gd %gs' | sed -n 's/ On .*: ${tag}$//p')"`;
   return {
     lines: [
-      `git stash push --include-untracked -m "wip" && ${selfCommand()} && git stash pop`,
+      `git stash push --include-untracked -m ${tag} && ${selfCommand()} && ${pop}`,
     ],
-    why: 'The stash is popped only after the sync succeeds. If the sync stops, the changes stay in the stash: finish or abort the sync, then run git stash pop. Committing the changes first works just as well. Rerunning with --allow-dirty only skips this check, and git rebase still refuses to run with unstaged changes, so it pairs best with --strategy merge.',
+    why: `The stash is popped only after the sync succeeds. If the sync stops, the changes stay in the stash: finish or abort the sync, then run ${pop}. Committing the changes first works just as well. Rerunning with --allow-dirty only skips this check, and git rebase still refuses to run with unstaged changes, so it pairs best with --strategy merge.`,
   };
 }
 
@@ -302,12 +315,16 @@ function argsWithStrategy(strategy) {
   return [...args, '--strategy', strategy];
 }
 
+// The number of merge commits on the branch that the base does not have.
+function countMerges(baseRef) {
+  return Number(gitOk(['rev-list', '--merges', '--count', `${baseRef}..HEAD`]));
+}
+
 // A rebase replays only the commits that are not merges, so an edit that exists only in a merge commit, such as a conflict resolution or a fix made while merging, is silently lost.
 // Refuse before the rebase starts, and name the merge strategy, which keeps every merge commit as it is.
 function refuseToFlattenMerges(branch, baseRef) {
-  const merges = gitOk(['rev-list', '--merges', `${baseRef}..HEAD`]);
-  if (!merges) return;
-  const count = merges.split('\n').length;
+  const count = countMerges(baseRef);
+  if (count === 0) return;
   fail(
     1,
     `⚠️ Refusing to rebase: ${branch} has ${count} merge commit(s) that ${baseRef} does not have. A rebase flattens merge commits and drops any edit made while merging. The branch was not changed.`,
@@ -515,29 +532,36 @@ function gitVersionAtLeast(major, minor) {
   return gotMajor > major || (gotMajor === major && gotMinor >= minor);
 }
 
+// The fetch of the base branch.
+// Without the destination, git updates the remote-tracking ref only when the fetch refspec of the remote covers the branch, and a single-branch clone then compares with a stale one.
+function fetchBaseArgs({ remote, baseBranch }) {
+  return [
+    'fetch',
+    remote,
+    `+refs/heads/${baseBranch}:refs/remotes/${remote}/${baseBranch}`,
+  ];
+}
+
 // Read-only assessment: fetch the base branch, then report ahead and behind
 // counts, a conflict preview, and a recommendation. Never changes the branch.
 function verify(options, branch) {
   const baseRef = `${options.remote}/${options.baseBranch}`;
+  const fetchArgs = fetchBaseArgs(options);
 
   console.log(
     'Verify mode: read-only assessment (no rebase, merge, or working-tree changes).',
   );
   console.log('');
-  printPlan([['git', 'fetch', options.remote, options.baseBranch]]);
+  printPlan([['git', ...fetchArgs]]);
 
   // Fetch to make the counts accurate. This updates the remote-tracking ref
   // only; it does not touch the current branch or working tree.
-  const fetch = spawnSync(
-    'git',
-    ['fetch', options.remote, options.baseBranch],
-    { stdio: 'inherit' },
-  );
+  const fetch = spawnSync('git', fetchArgs, { stdio: 'inherit' });
   if (fetch.status !== 0) {
     const code = fetch.status === null ? 1 : fetch.status;
     fail(
       code,
-      `❌ Command failed with exit code ${code}: git fetch ${options.remote} ${options.baseBranch}`,
+      `❌ Command failed with exit code ${code}: git ${fetchArgs.join(' ')}`,
       {
         lines: ['git remote -v', selfCommand()],
         why: `The fetch failed, so nothing was assessed. Confirm the remote "${options.remote}" exists and is reachable, then rerun the same command.`,
@@ -558,12 +582,9 @@ function verify(options, branch) {
     );
   }
 
-  const ahead = Number(
-    git(['rev-list', '--count', `${baseRef}..HEAD`]).stdout.trim() || '0',
-  );
-  const behind = Number(
-    git(['rev-list', '--count', `HEAD..${baseRef}`]).stdout.trim() || '0',
-  );
+  // gitOk stops on a failure, for example on a branch without commits, which must not look like 0 commits behind.
+  const ahead = Number(gitOk(['rev-list', '--count', `${baseRef}..HEAD`]));
+  const behind = Number(gitOk(['rev-list', '--count', `HEAD..${baseRef}`]));
   const clean = isWorktreeClean();
 
   // Preview conflicts with a trial merge that writes nothing. git merge-tree
@@ -575,13 +596,18 @@ function verify(options, branch) {
     else if (status === 1) conflicts = 'likely';
   }
 
+  // The real run refuses to rebase merge commits, so do not recommend that rebase.
+  const merges =
+    behind > 0 && options.strategy === 'rebase' ? countMerges(baseRef) : 0;
+  const strategy = merges > 0 ? 'merge' : options.strategy;
+
   let recommendation;
   if (behind === 0) {
     recommendation = 'up to date';
   } else if (conflicts === 'likely') {
-    recommendation = `sync recommended (${options.strategy}), resolve conflicts manually`;
+    recommendation = `sync recommended (${strategy}), resolve conflicts manually`;
   } else {
-    recommendation = `sync recommended (${options.strategy})`;
+    recommendation = `sync recommended (${strategy})`;
   }
 
   console.log('');
@@ -602,6 +628,11 @@ function verify(options, branch) {
     console.log(
       `⚠️ ${recommendation}. ${branch} is behind ${baseRef} by ${behind} commit(s).`,
     );
+    if (merges > 0) {
+      console.log(
+        `⚠️ ${branch} has ${merges} merge commit(s) that ${baseRef} does not have, so the rebase strategy would refuse to run.`,
+      );
+    }
   }
 
   // Verify changes nothing, so the next command is either the sync it just
@@ -612,10 +643,11 @@ function verify(options, branch) {
     return;
   }
 
-  const syncArgs = process.argv.slice(2).filter((arg) => arg !== '--verify');
+  const args = merges > 0 ? argsWithStrategy('merge') : process.argv.slice(2);
+  const syncArgs = args.filter((arg) => arg !== '--verify');
   printNextCommand({
     lines: [selfCommand(syncArgs)],
-    why: `Drop --verify to run the ${options.strategy} for real.${clean ? '' : ' Commit or stash the working-tree changes first.'} That run then names the push to follow it with.`,
+    why: `Drop --verify to run the ${strategy} for real.${clean ? '' : ' Commit or stash the working-tree changes first.'} That run then names the push to follow it with.`,
   });
 }
 
@@ -663,7 +695,7 @@ function main() {
   }
 
   const baseRef = `${options.remote}/${options.baseBranch}`;
-  const commands = [['git', 'fetch', options.remote, options.baseBranch]];
+  const commands = [['git', ...fetchBaseArgs(options)]];
   if (options.strategy === 'rebase') {
     commands.push(['git', 'rebase', baseRef]);
   } else {
