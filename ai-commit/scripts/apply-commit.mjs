@@ -12,9 +12,15 @@
 //   A failed rebase is aborted.
 //   Afterwards the tree and commit count must be unchanged, and the target subject must match the message file.
 //   A failed post-check resets the branch with git reset --keep to where that rebase started.
+// * Refuses a new commit, before it stages anything, while a merge, rebase, cherry-pick, or revert is in progress or a file has unresolved conflicts.
+// * Refuses a listed file of which only a part is staged, because committing it would add the part that the user left out.
+//   --staged commits exactly what is staged instead.
+// * After a commit of listed files, sets their index entries to the commit, so a hook that reformats and restages a file leaves no staged reversal.
+// * A reword keeps the trailers of the old message, such as Signed-off-by, unless the message file has its own "Trailers:" section.
 // * Refuses, with exit 2, to reword a commit that a remote-tracking branch already holds, because that rewrites published history.
+//   It refuses in the same way when the branch has an upstream that this clone does not track, because the commit may then be pushed.
 //   --allow-pushed lifts that refusal for --reword-head and --reword; pass it only after the user confirms rewriting published history.
-//   --reword-unpushed rewords only commits that no remote-tracking branch holds, so it needs no such flag.
+//   --reword-unpushed rewords only commits that no remote-tracking branch holds, so it takes no such flag.
 // * --reword-unpushed rewords each unpushed commit that has a <shortHash>.md file and keeps the others unchanged.
 //   It reads and validates every file before the first rebase, so a bad file rewrites nothing.
 //   A hash-named file that matches no unpushed commit is refused as a typo or a stale draft.
@@ -22,6 +28,7 @@
 // * Multi-commit plans are applied by apply-commit-plan.mjs, not this script.
 // Usage:
 //   node <skill-dir>/scripts/apply-commit.mjs --message-file msg.md --files a.md b.md
+//   node <skill-dir>/scripts/apply-commit.mjs --message-file msg.md --staged
 //   node <skill-dir>/scripts/apply-commit.mjs --reword-head --message-file msg.md
 //   node <skill-dir>/scripts/apply-commit.mjs --reword <hash> --message-file msg.md
 //   node <skill-dir>/scripts/apply-commit.mjs --reword <hash> --message-file msg.md --allow-pushed
@@ -30,19 +37,25 @@
 //   --message-file <path>   Message file for a single commit or reword.
 //   --files <path...>       Files to stage before committing (repeatable group).
 //   --all                   Stage every changed file (default commit mode only).
+//   --staged                Commit exactly what is staged, and stage nothing (default commit mode only).
 //   --reword-head           Reword HEAD only (message-only amend).
 //   --reword <hash>         Reword one older commit.
 //   --reword-unpushed       Reword the unpushed commits that have a message file, oldest-first.
 //   --messages-dir <dir>    Directory of <shortHash>.md files for --reword-unpushed; commits without one keep their message.
-//   --allow-pushed          Let --reword-head or --reword rewrite a commit that a remote-tracking branch holds.
+//   --allow-pushed          Let --reword-head or --reword rewrite a commit that a remote-tracking branch holds, or may hold.
 //   --skip-validate         Skip validate-commit-message checks.
 //   --help, -h              Show this message.
 // Output:
 // * Prints planned git actions, then a final status line.
 // * Exit codes: 0 success, 1 refusal or git failure, 2 invalid arguments,
 //   including a flag value that is missing or starts with -, or a reword
-//   target that a remote-tracking branch holds, without --allow-pushed.
+//   target that is or may be pushed, without --allow-pushed.
 // Version history:
+// * v1.11 - 2026-12-17 - Refuse a new commit during a merge, rebase, cherry-pick, or revert, with unresolved conflicts, or for a partly staged file, and add --staged.
+//   Keep the trailers of a reworded commit.
+//   Refuse a reword when the upstream of the branch is not tracked here, so the commit may be pushed.
+//   Clean the index after a hook that restages files.
+//   Exit 1, as documented, for a hash that names no commit.
 // * v1.10 - 2026-12-08 - Refuse, with exit 2, to reword a commit that a remote-tracking branch holds unless --allow-pushed is passed.
 //   Shell-quote the temp message file path in the rebase editor command, so a single quote in the temp directory path no longer breaks every older-commit reword.
 // * v1.9 - 2026-12-08 - Reject a value that starts with - for --message-file, --reword, and --messages-dir, so a following flag is never read as the value.
@@ -59,6 +72,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import {
+  commitBlocker,
+  commitTrailers,
   ensureGitRepo,
   fail,
   formatGitMessage,
@@ -67,10 +82,14 @@ import {
   gitOk,
   gitTry,
   optionValue,
+  partiallyStagedFiles,
   readMessageFile,
   resolveAllowedEmojis,
   runPrerequisiteChecks,
   stageCommitFiles,
+  stagedOutside,
+  syncIndexAfterCommit,
+  unknownPushState,
   validateMessage,
 } from './lib/commit-utils.mjs';
 
@@ -84,6 +103,10 @@ Options:
   --message-file <path>   Message file for a single commit or reword.
   --files <path...>       Files to stage before committing.
   --all                   Stage every changed file (default commit mode only).
+  --staged                Commit exactly what is staged, and stage nothing
+                          (default commit mode only). Use it for a file of
+                          which only a part is staged; --files and --all
+                          refuse such a file.
   --reword-head           Reword HEAD only.
   --reword <hash>         Reword one older commit.
   --reword-unpushed       Reword the unpushed commits that have a message
@@ -92,18 +115,24 @@ Options:
   --messages-dir <dir>    <shortHash>.md files for --reword-unpushed. Commits
                           without a file keep their message.
   --allow-pushed          Let --reword-head or --reword rewrite a commit that
-                          a remote-tracking branch already holds. Without it,
-                          such a reword is refused. Pass it only after the
-                          user confirms rewriting published history.
+                          a remote-tracking branch already holds, or may hold
+                          because this clone does not track the upstream.
+                          Without it, such a reword is refused. Pass it only
+                          after the user confirms rewriting published history.
   --skip-validate         Skip message validation.
   --help, -h              Show this message.
 
+A reword keeps the trailers of the old message, such as Signed-off-by. A
+"Trailers:" section in the message file replaces them.
+
 Exit codes:
   0  Success.
-  1  Refusal, prerequisite failure, or git error.
+  1  Refusal, prerequisite failure, or git error. A new commit is refused
+     during a merge, rebase, cherry-pick, or revert, with unresolved
+     conflicts, and for a file of which only a part is staged.
   2  Invalid arguments, including a flag value that is missing or starts
-     with -, or a --reword-head or --reword target that a remote-tracking
-     branch holds, without --allow-pushed.
+     with -, or a reword target that is or may be pushed, without
+     --allow-pushed.
 `);
 }
 
@@ -112,6 +141,7 @@ function parseArgs(argv) {
     messageFile: null,
     files: [],
     all: false,
+    staged: false,
     rewordHead: false,
     rewordHash: null,
     rewordUnpushed: false,
@@ -141,6 +171,9 @@ function parseArgs(argv) {
         break;
       case '--all':
         options.all = true;
+        break;
+      case '--staged':
+        options.staged = true;
         break;
       case '--reword-head':
         options.rewordHead = true;
@@ -202,9 +235,21 @@ function parseArgs(argv) {
     !options.rewordHash &&
     !options.rewordUnpushed &&
     options.files.length === 0 &&
-    !options.all
+    !options.all &&
+    !options.staged
   ) {
-    fail(2, 'New commits require --files or --all.');
+    fail(2, 'New commits require --files, --all, or --staged.');
+  }
+
+  if (
+    options.staged &&
+    (options.files.length > 0 ||
+      options.all ||
+      options.rewordHead ||
+      options.rewordHash ||
+      options.rewordUnpushed)
+  ) {
+    fail(2, '--staged cannot be combined with --files, --all, or a reword.');
   }
 
   return options;
@@ -224,10 +269,20 @@ function assertChecksPass(checks) {
 // Rewording it rewrites published history, and the branch then needs a force push, so it takes an explicit --allow-pushed.
 function assertNotPushed(hash, allowPushed) {
   const remoteBranches = getRemoteBranchesContaining(hash);
+  const shortHash = gitOk(['rev-parse', '--short', hash]);
   if (remoteBranches.length === 0) {
+    const unknown = unknownPushState();
+    if (unknown && !allowPushed) {
+      fail(
+        2,
+        `${unknown} Nothing was reworded. Pass --allow-pushed only after the user confirms rewriting published history.`,
+      );
+    }
+    if (unknown) {
+      console.log(`⚠️ ${unknown} --allow-pushed rewords ${shortHash} anyway.`);
+    }
     return;
   }
-  const shortHash = gitOk(['rev-parse', '--short', hash]);
   const where = remoteBranches.join(', ');
   if (!allowPushed) {
     fail(
@@ -241,15 +296,16 @@ function assertNotPushed(hash, allowPushed) {
 }
 
 function validateMessageFile(path, skipValidate) {
-  const { title, bullets, strayLines } = readMessageFile(path);
+  const { title, bullets, strayLines, trailers } = readMessageFile(path);
   if (skipValidate) {
-    return { title, bullets };
+    return { title, bullets, trailers };
   }
   const errors = validateMessage(
     title,
     bullets,
     strayLines,
     resolveAllowedEmojis(),
+    trailers,
   );
   if (errors.length > 0) {
     for (const error of errors) {
@@ -257,17 +313,64 @@ function validateMessageFile(path, skipValidate) {
     }
     fail(1, `Message file ${path} failed validation.`);
   }
-  return { title, bullets };
+  return { title, bullets, trailers };
 }
 
-function writeTempGitMessage(title, bullets) {
+function writeTempGitMessage({ title, bullets, trailers }) {
   const dir = mkdtempSync(join(tmpdir(), 'ai-commit-'));
   const file = join(dir, 'message.txt');
-  writeFileSync(file, `${formatGitMessage(title, bullets)}\n`, 'utf8');
+  writeFileSync(
+    file,
+    `${formatGitMessage(title, bullets, trailers ?? [])}\n`,
+    'utf8',
+  );
   return file;
 }
 
-function runGitCommit(messageFile, files, all) {
+// The message that replaces the one of hash.
+// Trailers such as Signed-off-by are records rather than prose, so they stay unless the message file has its own "Trailers:" section.
+function rewordMessage(message, hash) {
+  const old = commitTrailers(hash);
+  const shortHash = gitOk(['rev-parse', '--short', hash]);
+  const trailers = message.trailers ?? old;
+  if (message.trailers === null && old.length > 0) {
+    console.log(`Keeping the trailers of ${shortHash}: ${old.join('; ')}`);
+  }
+  const dropped = old.filter((trailer) => !trailers.includes(trailer));
+  if (dropped.length > 0) {
+    console.log(
+      `⚠️ The "Trailers:" section drops these trailers of ${shortHash}: ${dropped.join('; ')}`,
+    );
+  }
+  return writeTempGitMessage({ ...message, trailers });
+}
+
+// Run every check that can refuse a new commit before anything is staged.
+function assertCanCommit(files, staged) {
+  const blocker = commitBlocker();
+  if (blocker) {
+    fail(1, `${blocker} Nothing was staged or committed.`);
+  }
+  if (staged) {
+    return;
+  }
+  const partial = partiallyStagedFiles(files);
+  if (partial.length > 0) {
+    fail(
+      1,
+      `Only a part of these files is staged: ${partial.join(', ')}. Committing them would add the part that is not staged, so nothing was staged or committed. Either stage the rest with "git add", or rerun with --staged to commit exactly what is staged.`,
+    );
+  }
+}
+
+function runGitCommit(messageFile, { files, all, staged }) {
+  assertCanCommit(all ? null : files, staged);
+  if (staged) {
+    console.log(`git commit -F ${messageFile}`);
+    gitOk(['commit', '-F', messageFile]);
+    return;
+  }
+
   if (all) {
     console.log('git add -A');
     gitOk(['add', '-A']);
@@ -280,6 +383,7 @@ function runGitCommit(messageFile, files, all) {
   // staged outside this group stays out of the commit.
   // --literal-pathspecs keeps a name such as page[1].md from also matching page1.md.
   console.log(`git --literal-pathspecs add -A -- ${files.join(' ')}`);
+  const outside = stagedOutside(files);
   stageCommitFiles(files);
   console.log(
     `git --literal-pathspecs commit --only -F ${messageFile} -- ${files.join(' ')}`,
@@ -293,6 +397,15 @@ function runGitCommit(messageFile, files, all) {
     '--',
     ...files,
   ]);
+  syncIndexAfterCommit(outside, (args) => {
+    const result = gitTry(args);
+    if (!result.ok) {
+      console.error(
+        `⚠️ The commit exists, but its index entries could not be refreshed:\n${result.stderr}`,
+      );
+    }
+    return result.stdout;
+  });
 }
 
 // batchNote is appended to every failure message, so a failure partway through --reword-unpushed reports the commits already reworded.
@@ -410,11 +523,12 @@ function rebaseReword(positionFromHead, messageFile, failReword) {
   }
 }
 
-function rewordHash(hash, messageFile, allowPushed) {
+function rewordHash(hash, message, allowPushed) {
   const resolved = gitOk(['rev-parse', '--verify', `${hash}^{commit}`]);
   // Check before the HEAD shortcut, so a hash that names HEAD gets the same refusals as --reword-head.
   assertChecksPass(runPrerequisiteChecks(resolved));
   assertNotPushed(resolved, allowPushed);
+  const messageFile = rewordMessage(message, resolved);
 
   const head = gitOk(['rev-parse', 'HEAD']);
   if (resolved === head) {
@@ -434,6 +548,10 @@ const HASH_FILE_RE = /^[0-9a-f]{4,40}\.md$/;
 // Rewords the unpushed commits that have a <shortHash>.md file and keeps the rest unchanged.
 // Every file is read and validated before the first rebase, so a bad file rewrites nothing.
 function rewordUnpushed(messagesDir, skipValidate) {
+  const unknown = unknownPushState();
+  if (unknown) {
+    fail(2, `${unknown} Nothing was reworded.`);
+  }
   const hashes = getUnpushedCommits();
   if (hashes.length === 0) {
     fail(1, 'No unpushed commits to reword.');
@@ -472,11 +590,11 @@ function rewordUnpushed(messagesDir, skipValidate) {
       console.log(`Keeping ${shortHash} unchanged: no ${shortHash}.md.`);
       continue;
     }
-    const { title, bullets } = validateMessageFile(messagePath, skipValidate);
+    const message = validateMessageFile(messagePath, skipValidate);
     targets.push({
       shortHash,
       positionFromHead: total - 1 - index,
-      message: writeTempGitMessage(title, bullets),
+      message: rewordMessage(message, hashes[index]),
     });
   }
   if (targets.length === 0) {
@@ -513,27 +631,26 @@ function main() {
     return;
   }
 
-  const { title, bullets } = validateMessageFile(
+  const message = validateMessageFile(
     options.messageFile,
     options.skipValidate,
   );
-  const tempMessage = writeTempGitMessage(title, bullets);
 
   if (options.rewordHead) {
     assertChecksPass(runPrerequisiteChecks('HEAD'));
     assertNotPushed(gitOk(['rev-parse', 'HEAD']), options.allowPushed);
-    rewordAtPosition(0, tempMessage);
+    rewordAtPosition(0, rewordMessage(message, 'HEAD'));
     console.error('✅ Reworded HEAD.');
     return;
   }
 
   if (options.rewordHash) {
-    rewordHash(options.rewordHash, tempMessage, options.allowPushed);
+    rewordHash(options.rewordHash, message, options.allowPushed);
     console.error(`✅ Reworded ${options.rewordHash}.`);
     return;
   }
 
-  runGitCommit(tempMessage, options.files, options.all);
+  runGitCommit(writeTempGitMessage(message), options);
   console.error('✅ Created commit.');
 }
 

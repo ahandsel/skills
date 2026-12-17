@@ -21,6 +21,8 @@
 // * Exit codes: 0 success, 1 git failure, 2 invalid arguments, including a
 //   flag value that is missing or starts with -.
 // Version history:
+// * v1.5 - 2026-12-17 - Add the body and trailers of each commit, the partly staged files of the working tree, and a warning when the push state of the branch is unknown.
+//   Read a rename that git add -N recorded.
 // * v1.4 - 2026-12-08 - Reject a value that starts with - for --commit, so --commit --head is an argument error instead of a lookup of --head.
 // * v1.3 - 2026-10-29 - Added to repo.
 
@@ -32,7 +34,10 @@ import {
   gitOk,
   gitTry,
   optionValue,
+  parseStatusZ,
+  partiallyStagedFiles,
   resolveStyleGuide,
+  unknownPushState,
 } from './lib/commit-utils.mjs';
 
 function printUsage() {
@@ -115,25 +120,6 @@ function parseArgs(argv) {
   return options;
 }
 
-// Null-separated porcelain keeps paths literal.
-// A rename or copy record is the destination path, then the source path.
-function parseStatusZ(porcelain) {
-  const files = [];
-  const tokens = porcelain.split('\0');
-  for (let index = 0; index < tokens.length; index++) {
-    const entry = tokens[index];
-    if (!entry) continue;
-    const xy = entry.slice(0, 2);
-    files.push({ status: xy, path: entry.slice(3) });
-    if (xy[0] === 'R' || xy[0] === 'C') {
-      index += 1;
-      const source = tokens[index];
-      if (source) files.push({ status: xy, path: source });
-    }
-  }
-  return files;
-}
-
 // git diff omits untracked files.
 // Compare each one with an empty file so the payload still contains its text.
 function untrackedDiff(path) {
@@ -162,6 +148,7 @@ function gatherWorktree() {
     clean: files.length === 0,
     status: files.map((file) => `${file.status} ${file.path}`).join('\n'),
     files,
+    partiallyStaged: partiallyStagedFiles(),
     stagedDiff,
     unstagedDiff,
   };
@@ -169,8 +156,9 @@ function gatherWorktree() {
 
 function gatherUnpushed() {
   const hashes = getUnpushedCommits();
+  const pushStateUnknown = unknownPushState();
   if (hashes.length === 0) {
-    return { commits: [], empty: true };
+    return { commits: [], empty: true, pushStateUnknown };
   }
 
   const commits = hashes.map((hash, index) => ({
@@ -178,7 +166,7 @@ function gatherUnpushed() {
     ...commitSummary(hash),
   }));
 
-  return { commits, empty: false };
+  return { commits, empty: false, pushStateUnknown };
 }
 
 function gatherCommit(hash) {
@@ -244,6 +232,23 @@ function buildPayload(repoRoot, options) {
   return payload;
 }
 
+// Quote the old message, so that its text cannot be read as part of the report.
+function messageLines(commit) {
+  if (!commit.body) return [];
+  return ['', 'Body:', '', ...commit.body.split('\n').map((l) => `> ${l}`)];
+}
+
+function pushLines(commit) {
+  const lines = [];
+  if (commit.remoteBranches.length > 0) {
+    lines.push(`- ⚠️ Likely pushed to: ${commit.remoteBranches.join(', ')}`);
+  }
+  if (commit.pushStateUnknown) {
+    lines.push(`- ⚠️ ${commit.pushStateUnknown}`);
+  }
+  return lines;
+}
+
 function toMarkdown(payload) {
   const lines = [`# ai-commit context (${payload.mode})`, ''];
   lines.push(`Style guide: \`${payload.styleGuide.path}\``);
@@ -262,6 +267,9 @@ function toMarkdown(payload) {
       lines.push('```');
       lines.push(payload.worktree.status);
       lines.push('```');
+      for (const path of payload.worktree.partiallyStaged) {
+        lines.push(`- ⚠️ Only a part of ${path} is staged.`);
+      }
       if (payload.worktree.stagedDiff) {
         lines.push(
           '',
@@ -295,11 +303,7 @@ function toMarkdown(payload) {
         for (const check of commit.checks) {
           lines.push(`- ${check.ok ? '✅' : '❌'} ${check.detail}`);
         }
-        if (commit.likelyPushed) {
-          lines.push(
-            `- ⚠️ Likely pushed to: ${commit.remoteBranches.join(', ')}`,
-          );
-        }
+        lines.push(...pushLines(commit), ...messageLines(commit));
         lines.push('', '```diff', commit.patch, '```', '');
       }
     }
@@ -311,11 +315,7 @@ function toMarkdown(payload) {
     for (const check of payload.commit.checks) {
       lines.push(`- ${check.ok ? '✅' : '❌'} ${check.detail}`);
     }
-    if (payload.commit.likelyPushed) {
-      lines.push(
-        `- ⚠️ Likely pushed to: ${payload.commit.remoteBranches.join(', ')}`,
-      );
-    }
+    lines.push(...pushLines(payload.commit), ...messageLines(payload.commit));
     lines.push('', '```diff', payload.commit.patch, '```');
     if (payload.note) {
       lines.push('', payload.note);

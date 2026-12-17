@@ -1,8 +1,8 @@
 // commit-utils.mjs notes
 // General notes:
 // * Purpose: Shared library for the ai-commit scripts: git helpers, style guide
-//   resolution, message file parsing, message validation, and reword
-//   prerequisite checks.
+//   resolution, message file parsing, message validation, reword prerequisite
+//   checks, and the checks and index cleanup around a new commit.
 // Usage:
 //   import { gitOk, validateMessage } from './lib/commit-utils.mjs';
 //   node <skill-dir>/scripts/lib/commit-utils.mjs --help
@@ -13,13 +13,17 @@
 //   and exits the process.
 // * A direct run prints a ✅ notice that names the workflow scripts, and exits 0.
 // Version history:
+// * v1.10 - 2026-12-17 - Add the body and trailers of a commit to commitSummary(), and an optional "Trailers:" section to the message file.
+//   Add the shared guards for a git operation in progress, partly staged files, and an unknown push state.
+//   Add the index cleanup after a hook that restages files, and one status parser that reads a rename in either column.
+//   Exit 1 on every git failure, and reject every second emoji in a title, not only the ones that the style guide lists.
 // * v1.9 - 2026-12-08 - Handle --help when the file is run directly, so a direct run explains that it is a library.
 // * v1.8 - 2026-12-08 - Find a tracked repo-commit-style-guide.md from the repository top, with paths relative to it, so a run from a subdirectory no longer falls back to the default guide.
 //   Add optionValue(), which rejects a missing flag value or one that starts with -.
 // * v1.7 - 2026-12-02 - Added to repo.
 
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
@@ -78,7 +82,7 @@ export function gitOk(args) {
   const result = git(args);
   if (result.status !== 0) {
     fail(
-      result.status || 1,
+      1,
       `git ${args.join(' ')} failed:\n${(result.stderr || result.stdout || '').trim()}`,
     );
   }
@@ -173,15 +177,26 @@ export function parseMessageFile(content) {
   // Body lines that are not "- " bullets, such as the second line of a wrapped bullet.
   // They are kept for validateMessage to reject, because the commit would otherwise drop them silently.
   const strayLines = [];
+  // null means that the file has no "Trailers:" section, which differs from an empty one: a reword then keeps the trailers of the old message.
+  let trailers = null;
   let inMessage = false;
 
   for (const line of lines) {
+    // The trailers come last, so every later line belongs to them, and validateMessage checks each one.
+    if (trailers) {
+      if (line.trim() !== '') trailers.push(line.trimEnd());
+      continue;
+    }
     if (line.startsWith('Title:')) {
       title = line.slice('Title:'.length).trim();
       continue;
     }
     if (line.trim() === 'Message:') {
       inMessage = true;
+      continue;
+    }
+    if (inMessage && line.trim() === 'Trailers:') {
+      trailers = [];
       continue;
     }
     if (!inMessage || line.trim() === '') {
@@ -198,7 +213,7 @@ export function parseMessageFile(content) {
     fail(2, 'Message file must include a line starting with "Title:".');
   }
 
-  return { title, bullets, strayLines };
+  return { title, bullets, strayLines, trailers };
 }
 
 export function readMessageFile(filePath) {
@@ -211,16 +226,21 @@ export function readMessageFile(filePath) {
   return parseMessageFile(content);
 }
 
-export function formatGitMessage(title, bullets) {
-  if (bullets.length === 0) {
-    return title;
-  }
-  return `${title}\n\n${bullets.map((b) => `- ${b}`).join('\n')}`;
+// Git reads trailers only from the last paragraph, so they get their own.
+export function formatGitMessage(title, bullets, trailers = []) {
+  return [title, bullets.map((b) => `- ${b}`).join('\n'), trailers.join('\n')]
+    .filter(Boolean)
+    .join('\n\n');
 }
 
 export function titleLength(title) {
   return [...new Intl.Segmenter().segment(title)].length;
 }
+
+// A character that shows as an emoji: one that does so by default, one that the emoji variation selector turns into one, or a keycap.
+// A plain sign such as the trademark sign is text, so it stays allowed.
+const EMOJI_RE =
+  /\p{Emoji_Presentation}|\p{Extended_Pictographic}\uFE0F|\u20E3/u;
 
 export function validateTitle(title, allowedEmojis = DEFAULT_EMOJIS) {
   const errors = [];
@@ -254,10 +274,7 @@ export function validateTitle(title, allowedEmojis = DEFAULT_EMOJIS) {
     if (!rest.startsWith(' ') || rest.trim() === '') {
       errors.push('Title must include text after the emoji.');
     }
-    const extraEmoji = allowedEmojis.some(
-      (e) => e !== emoji && rest.includes(e),
-    );
-    if (extraEmoji) {
+    if (EMOJI_RE.test(rest) || allowedEmojis.some((e) => rest.includes(e))) {
       errors.push('Title must start with exactly one emoji.');
     }
   }
@@ -265,11 +282,15 @@ export function validateTitle(title, allowedEmojis = DEFAULT_EMOJIS) {
   return errors;
 }
 
+// The "Token: value" form that git writes, such as "Signed-off-by: Name <address>".
+const TRAILER_RE = /^[A-Za-z0-9-]+: \S/;
+
 export function validateMessage(
   title,
   bullets,
   strayLines = [],
   allowedEmojis = DEFAULT_EMOJIS,
+  trailers = null,
 ) {
   const errors = validateTitle(title, allowedEmojis);
 
@@ -289,6 +310,14 @@ export function validateMessage(
     }
   }
 
+  for (const trailer of trailers ?? []) {
+    if (!TRAILER_RE.test(trailer)) {
+      errors.push(
+        `Trailer line "${trailer}" must have the form "Token: value"; put other text in a "- " bullet.`,
+      );
+    }
+  }
+
   return errors;
 }
 
@@ -305,11 +334,112 @@ export function isMergeCommit(hash) {
   return parentCount > 1;
 }
 
-export function isRebaseInProgress() {
-  return ['rebase-merge', 'rebase-apply'].some((dir) => {
-    const path = gitTry(['rev-parse', '--git-path', dir]).stdout;
-    return path !== '' && existsSync(path);
-  });
+// Null-separated porcelain keeps paths literal.
+// A rename or copy record is the destination path, then the source path.
+// The second column holds the R when the new path was added with git add -N.
+export function parseStatusZ(porcelain) {
+  const files = [];
+  const tokens = porcelain.split('\0');
+  for (let index = 0; index < tokens.length; index++) {
+    const entry = tokens[index];
+    if (!entry) continue;
+    const status = entry.slice(0, 2);
+    files.push({ status, path: entry.slice(3) });
+    if (/[RC]/.test(status)) {
+      index += 1;
+      const source = tokens[index];
+      if (source) files.push({ status, path: source });
+    }
+  }
+  return files;
+}
+
+const MERGE_MARKERS = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD'];
+const REBASE_MARKERS = ['rebase-merge', 'rebase-apply'];
+
+// The first marker that git keeps in its folder during the operation, or null.
+function findMarker(markers) {
+  const gitDir = gitOk(['rev-parse', '--absolute-git-dir']);
+  return markers.find((marker) => existsSync(join(gitDir, marker))) ?? null;
+}
+
+// Why a new commit must wait, or null.
+// Staging a conflicted file marks it as resolved, with its conflict markers in it.
+// A conflict can also exist without a marker, for example after git stash pop.
+export function commitBlocker() {
+  const marker = findMarker([...MERGE_MARKERS, ...REBASE_MARKERS]);
+  if (marker) {
+    return `A merge, rebase, cherry-pick, or revert is in progress (${marker}); finish or abort it first.`;
+  }
+  const unmerged = gitOk(['ls-files', '-u', '-z', '--full-name', '--', ':/']);
+  if (unmerged) {
+    const paths = unmerged
+      .split('\0')
+      .filter(Boolean)
+      .map((entry) => entry.slice(entry.indexOf('\t') + 1));
+    return `These files have unresolved conflicts: ${[...new Set(paths)].join(', ')}. Resolve them first.`;
+  }
+  return null;
+}
+
+// Read the folder, because a lookup by name also finds README.md for readme.md on macOS and Windows.
+function isFileOnDisk(path) {
+  try {
+    const name = basename(path).normalize('NFC');
+    return readdirSync(dirname(path), { withFileTypes: true }).some(
+      (entry) => !entry.isDirectory() && entry.name.normalize('NFC') === name,
+    );
+  } catch {
+    return false;
+  }
+}
+
+// The files of which only a part is staged, so that committing the working-tree version would add what the user left out.
+// A staged deletion whose file is still on disk, from git rm --cached, counts too, because committing that path adds the file back.
+// files limits the check to those paths, relative to the current folder.
+export function partiallyStagedFiles(files = null) {
+  const root = ensureGitRepo();
+  const status = gitOk([
+    '--literal-pathspecs',
+    'status',
+    '--porcelain=v1',
+    '-z',
+    '--no-renames',
+    '--untracked-files=no',
+    '--ignore-submodules=dirty',
+    ...(files ? ['--', ...files] : []),
+  ]);
+  return parseStatusZ(status)
+    .filter(({ status: xy, path }) =>
+      xy === 'D ' ? isFileOnDisk(join(root, path)) : !xy.includes(' '),
+    )
+    .map(({ path }) => path);
+}
+
+// Whether the commits of the current branch can be on a remote without any remote-tracking branch that shows it.
+// A single-branch clone fetches only one branch, so pushing another one creates no remote-tracking branch.
+// Returns the reason with the way forward, or null when the remote-tracking branches can be trusted.
+export function unknownPushState() {
+  const head = gitTry(['symbolic-ref', '--quiet', 'HEAD']);
+  if (!head.ok) return null;
+  const branch = head.stdout.replace(/^refs\/heads\//, '');
+  const config = (key) => gitTry(['config', '--get', key]).stdout;
+  const merge = config(`branch.${branch}.merge`);
+  const remote = config(`branch.${branch}.remote`);
+  // A remote of "." means that the upstream is a local branch.
+  if (
+    !merge ||
+    remote === '.' ||
+    gitTry(['rev-parse', '--verify', '-q', '@{upstream}']).ok
+  ) {
+    return null;
+  }
+  const upstream = merge.replace(/^refs\/heads\//, '');
+  // gh pr checkout stores the URL of a fork in place of a remote name.
+  const fetchIt = config(`remote.${remote}.url`)
+    ? `run "git remote set-branches --add ${remote} ${upstream}" and "git fetch ${remote}"`
+    : 'add that repository with "git remote add", fetch it, and set the upstream with "git branch --set-upstream-to"';
+  return `Branch ${branch} tracks ${upstream} on ${remote || 'an unnamed remote'}, but this clone has no remote-tracking branch for it, so its commits may already be pushed. If the branch still exists there, ${fetchIt}. If it was deleted there, run "git branch --unset-upstream".`;
 }
 
 export function runPrerequisiteChecks(hash) {
@@ -360,7 +490,16 @@ export function runPrerequisiteChecks(hash) {
         : `Merge commits exist between ${resolved} and HEAD; a rebase reword would flatten them.`,
   });
 
-  const rebaseInProgress = isRebaseInProgress();
+  const mergeMarker = findMarker(MERGE_MARKERS);
+  checks.push({
+    name: 'no-merge-in-progress',
+    ok: !mergeMarker,
+    detail: mergeMarker
+      ? `A merge, cherry-pick, or revert is in progress (${mergeMarker}); finish or abort it first.`
+      : 'No merge, cherry-pick, or revert is in progress.',
+  });
+
+  const rebaseInProgress = findMarker(REBASE_MARKERS) !== null;
   checks.push({
     name: 'no-rebase-in-progress',
     ok: !rebaseInProgress,
@@ -409,8 +548,16 @@ export function getRemoteBranchesContaining(hash) {
     .filter(Boolean);
 }
 
+// The trailers that git finds in a commit message, one "Token: value" string each.
+export function commitTrailers(hash) {
+  return gitOk(['log', '-1', '--format=%(trailers:only,unfold)', hash])
+    .split('\n')
+    .filter(Boolean);
+}
+
 export function commitSummary(hash) {
   const subject = gitOk(['log', '-1', '--format=%s', hash]);
+  const body = gitOk(['log', '-1', '--format=%b', hash]);
   const shortHash = gitOk(['rev-parse', '--short', hash]);
   const files = gitOk(['show', '--name-status', '--format=', hash])
     .split('\n')
@@ -418,16 +565,20 @@ export function commitSummary(hash) {
   const patch = gitOk(['show', '--patch', '--format=', hash]);
   const checks = runPrerequisiteChecks(hash);
   const remoteBranches = getRemoteBranchesContaining(hash);
+  const pushStateUnknown = unknownPushState();
 
   return {
     hash,
     shortHash,
     subject,
+    body,
+    trailers: commitTrailers(hash),
     files,
     patch,
     checks,
-    likelyPushed: remoteBranches.length > 0,
+    likelyPushed: remoteBranches.length > 0 || pushStateUnknown !== null,
     remoteBranches,
+    pushStateUnknown,
     isMerge: isMergeCommit(hash),
   };
 }
@@ -460,6 +611,60 @@ export function stageCommitFiles(
   );
   if (toStage.length > 0) {
     runGit(['--literal-pathspecs', 'add', '-A', '--', ...toStage]);
+  }
+}
+
+// The staged paths that the given files do not cover. Call it before the commit, and pass the result to syncIndexAfterCommit().
+export function stagedOutside(files, runGit = gitOk) {
+  const staged = (paths) =>
+    runGit([
+      '--literal-pathspecs',
+      'diff',
+      '--cached',
+      '--no-renames',
+      '--name-only',
+      '-z',
+      ...paths,
+    ])
+      .split('\0')
+      .filter(Boolean);
+  const covered = new Set(staged(['--', ...files]));
+  return new Set(staged([]).filter((path) => !covered.has(path)));
+}
+
+// git commit --only runs the hooks on a temporary index.
+// When a hook reformats and restages a file, the commit gets the new content, but the real index keeps the old one, which is then a staged reversal of the hook's work.
+// So set the index entry of every committed path to the commit, except for paths that were staged outside the group.
+export function syncIndexAfterCommit(outside, runGit = gitOk) {
+  const names = (args) => runGit(args).split('\0').filter(Boolean);
+  const committed = new Set(
+    names([
+      'diff-tree',
+      '--root',
+      '--no-commit-id',
+      '--no-renames',
+      '--name-only',
+      '-r',
+      '-z',
+      'HEAD',
+    ]),
+  );
+  const stale = names([
+    'diff',
+    '--cached',
+    '--no-renames',
+    '--name-only',
+    '-z',
+    'HEAD',
+  ]).filter((path) => committed.has(path) && !outside.has(path));
+  if (stale.length > 0) {
+    runGit([
+      'reset',
+      '-q',
+      'HEAD',
+      '--',
+      ...stale.map((path) => `:(top,literal)${path}`),
+    ]);
   }
 }
 

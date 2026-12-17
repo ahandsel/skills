@@ -11,15 +11,29 @@ The gather payload and the apply script run the same checks before any reword:
 * The commit exists and is reachable from `HEAD`.
 * The commit is not a merge commit.
 * No merge commits exist between the commit and `HEAD`.
+* No merge, cherry-pick, or revert is in progress.
 * No rebase is already in progress.
 * The working tree and index are clean.
   `--head`, `--auto --head`, and `--auto --commit` stash local changes before the checks run, so this check passes (see [Stash and restore][stash-and-restore]).
+  The stash command refuses to run while another git operation is in progress, because a stash would make git forget it.
 
 If any check fails, stop and report it.
 
 `apply-commit.mjs` also refuses, with exit 2, a `--reword-head` or `--reword` target that a remote-tracking branch already holds, because rewording it rewrites published history.
 Pass `--allow-pushed` only in the default `--commit <hash>` flow, after the user explicitly confirms rewriting published history, and never under `--auto`.
 `--reword-unpushed` rewords only commits that no remote-tracking branch holds, so it never needs that flag.
+
+A clone of a single branch has no remote-tracking branch for any other branch, so it cannot show that a commit is pushed.
+When the current branch has an upstream without a remote-tracking branch, every reword mode exits 2 and names the command that fixes it.
+`--allow-pushed` lifts that refusal too, but not for `--reword-unpushed`.
+The script cannot notice a branch that was pushed from such a clone without `-u`, because git then records no upstream.
+
+
+## Old message
+
+The gather payload holds the old `body` and `trailers` of each commit.
+The new message replaces the body, so carry its facts over in the draft.
+The script keeps the trailers by itself and prints them, unless the message file has its own `Trailers:` section.
 
 
 ## Failure handling
