@@ -14,15 +14,19 @@
 //   Unused definitions stay where they are and are reported.
 //   A `[label]: url` line directly under paragraph text is not a definition, because a definition
 //   cannot interrupt a paragraph, so it is left unchanged and reported.
-// * Skips front matter, fenced code blocks, inline code spans, HTML comments, inline HTML tags,
-//   escaped brackets, existing reference links, and footnotes.
-//   A fence opens as CommonMark says: at most 3 spaces of indent (or 3 past the content column
-//   of a list item), inside a blockquote too, and never with a backtick in a backtick fence's
-//   info string, so a line that starts with a code span such as ```js``` is not a fence.
-//   A fence in a blockquote ends with the blockquote.
-//   Indented code blocks are not detected, so review the diff.
-// * A fence that is never closed turns the rest of the file into code, so it is reported and
-//   the definitions that would go at the end of the file go above it.
+// * A definition stays where it is, with a warning, when a move could change what the page
+//   shows: its label is defined more than once, its URL or title sits on a second line, or it
+//   is all that separates two lists, quotes, or code blocks.
+// * Skips front matter, code blocks, HTML blocks, inline code spans, HTML comments, inline HTML
+//   tags, escaped brackets, existing reference links, and footnotes.
+//   A block scanner follows the CommonMark rules, also inside list items and blockquotes:
+//   a fence can start on a list item line (`1. ```bash`), a line that starts with a code span
+//   such as ```js``` is not a fence, and a fence ends with the list item or quote that holds it.
+//   HTML blocks include comments, `<script>`, `<style>`, `<pre>`, and `<div>`.
+// * A fence or an HTML block that is never closed takes the rest of the file, so it is reported
+//   and the definitions that would go at the end of the file go above it.
+// * Input must be UTF-8. A byte order mark and the ending of each line, also in a file that
+//   mixes CRLF and LF, are kept.
 // * An autolink's visible text escapes `\`, `` ` ``, `*`, `_`, `~`, `[`, and `]`, so part of a URL
 //   never renders as emphasis or code; that escaped text is also the label.
 // * Leaves in-document anchor links (a URL that starts with `#`) inline, and never moves an
@@ -47,9 +51,17 @@
 // * `--stdout`: prints the converted content of a single file; the report goes to stderr.
 // * `--json`: prints the per-file results as a JSON array.
 // * Exit codes: 0 = nothing to convert (or `--write` and `--stdout` finished),
-//   1 = check mode found links to convert or definitions to move, 2 = usage or file error.
+//   1 = check mode found links to convert or definitions to move, 2 = usage or file error,
+//   such as a file that is not UTF-8 or that cannot be written.
 //
 // Version history:
+// * v1.4 - 2026-12-17 - Skip a code fence that starts on a list item line, indented code, and
+//   HTML blocks, with a CommonMark block scanner that also finds the headings and definitions.
+//   Keep a definition in place when a move could change the page (a duplicate label, a
+//   definition on two lines, or one between two blocks). Refuse a file that is not UTF-8, keep
+//   a byte order mark and mixed line endings, and exit 2 when a file cannot be written. Warn
+//   when a link gains the title of another link. Set the exit code instead of calling
+//   process.exit(), so piped output is never cut off.
 // * v1.3 - 2026-12-08 - Do not open a fence on a line that starts with a code span (```js```) or
 //   that is indented 4 or more spaces past its list item, detect fences inside blockquotes,
 //   warn on a fence that is never closed and put the end-of-file definitions above it, and
@@ -66,23 +78,16 @@ import { pathToFileURL } from 'node:url';
 class UsageError extends Error {}
 
 const ATX_RE = /^ {0,3}(#{1,6})(?:[ \t]|$)/;
-const SETEXT_RE = /^ {0,3}(=+|-+)[ \t]*$/;
-// A fence line: indent, a run of 3 or more backticks or tildes, and the info string.
-const FENCE_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
-const LIST_ITEM_RE = /^([ \t]*)([*+-]|\d{1,9}[.)])([ \t]+|$)/;
-const QUOTE_MARKER_RE = /^ {0,3}> ?/;
+// A link definition at the start of a paragraph. Its URL and its title may each sit on the
+// next line.
 const DEF_RE =
-  /^ {0,3}\[((?:[^[\]\\]|\\.)+)\]:[ \t]*(<[^<>]*>|\S+)(?:[ \t]+("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))?[ \t]*$/;
+  /^ {0,3}\[((?:[^[\]\\]|\\.)+)\]:[ \t]*\n?[ \t]*(<[^<>\n]*>|[^\s<]\S*)(?:(?:[ \t]+|[ \t]*\n[ \t]*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))?[ \t]*(?:\n|$)/;
 const LIST_RE = /^\s*(?:[*+-]|\d+[.)])(?:\s|$)/;
 const AUTOLINK_RE = /^<([A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*)>/;
 const EMAIL_AUTOLINK_RE = /^<[^\s<>@]+@[^\s<>]+>/;
 const HTML_TAG_RE = /^<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?\/?>/;
 const TOC_TITLE_RE = /^(?:table of contents|contents)$/i;
 const OMIT_TOC_RE = /<!--\s*omit\s+(?:in|from)\s+toc\s*-->/i;
-const COMMENT_BLOCK_RE = /^ {0,3}<!--/;
-const THEMATIC_BREAK_RE =
-  /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
-
 function printUsage() {
   console.log(
     [
@@ -104,13 +109,15 @@ function printUsage() {
       'Anchor links such as [Overview](#overview) stay inline, and table-of-contents',
       'sections ("Table of contents", "Contents", or an omit-in-toc heading over a list',
       'of anchor links) are left unchanged.',
-      'Fenced code blocks, also inside blockquotes and list items, are never changed.',
-      'A fence that is never closed is reported, and the definitions go above it.',
+      'Code blocks and HTML blocks, also inside blockquotes and list items, are never',
+      'changed. A fence or an HTML block that is never closed is reported, and the',
+      'definitions go above it.',
+      'A definition that cannot move safely stays in place and is reported.',
       '',
       'Exit codes:',
       '  0  nothing to convert, or --write / --stdout finished',
       '  1  check mode found links to convert or definitions to move',
-      '  2  usage or file error',
+      '  2  usage or file error, such as a file that is not UTF-8',
     ].join('\n'),
   );
 }
@@ -177,69 +184,6 @@ function parseArgs(argv) {
 
 const isBlank = (line) => /^\s*$/.test(line);
 
-// Width of leading whitespace, with tab stops every 4 columns.
-function indentWidth(line) {
-  let width = 0;
-  for (const ch of /^[ \t]*/.exec(line)[0]) {
-    width = ch === '\t' ? width + 4 - (width % 4) : width + 1;
-  }
-  return width;
-}
-
-// Strips up to `max` blockquote markers and returns how many it removed and the rest.
-function stripQuotes(line, max = Infinity) {
-  let rest = line;
-  let depth = 0;
-  while (depth < max) {
-    const m = QUOTE_MARKER_RE.exec(rest);
-    if (!m) break;
-    rest = rest.slice(m[0].length);
-    depth += 1;
-  }
-  return { depth, rest };
-}
-
-// A fence opens with 3 or more backticks or tildes, indented at most 3 columns past `base`,
-// the content column of the list item that holds the line (0 outside a list).
-// A backtick fence's info string cannot contain a backtick, so a line that starts with a
-// code span such as ```js``` does not open a fence.
-function fenceOpen(line, base = 0) {
-  const m = FENCE_RE.exec(line);
-  if (!m || indentWidth(line) - base > 3) return null;
-  if (m[2][0] === '`' && m[3].includes('`')) return null;
-  return { char: m[2][0], length: m[2].length, base };
-}
-
-function isFenceClose(line, fence) {
-  const m = FENCE_RE.exec(line);
-  return (
-    m !== null &&
-    /^[ \t]*$/.test(m[3]) &&
-    m[2][0] === fence.char &&
-    m[2].length >= fence.length &&
-    indentWidth(line) - fence.base <= 3
-  );
-}
-
-// Follows the content columns of open list items, so a fence inside a list item may be
-// indented up to 3 columns past the item's content column, as CommonMark allows.
-// Call it on each line outside a fence; it returns the content column that holds the line.
-function createListTracker() {
-  const columns = [];
-  return (line) => {
-    if (isBlank(line)) return columns.at(-1) ?? 0;
-    const indent = indentWidth(line);
-    while (columns.length > 0 && indent < columns.at(-1)) columns.pop();
-    const base = columns.at(-1) ?? 0;
-    const item = LIST_ITEM_RE.exec(line);
-    if (item && indent - base <= 3) {
-      const gap = item[3] === '' ? 1 : item[3].replace(/\t/g, '    ').length;
-      columns.push(indent + item[2].length + (gap > 4 ? 1 : gap));
-    }
-    return base;
-  };
-}
-
 // Link text is inline content, so escape the characters that would turn part of a URL
 // into emphasis, code, strikethrough, or a nested link.
 function escapeLinkText(text) {
@@ -298,22 +242,237 @@ function compareText(a, b) {
 }
 
 function sortEntries(entries) {
-  return [...entries].sort(
-    (a, b) =>
-      compareText(normLabel(a.label), normLabel(b.label)) ||
-      compareText(a.label, b.label),
+  // The sort is stable, so two definitions of one label keep their order, and the first one
+  // still wins.
+  return [...entries].sort((a, b) =>
+    compareText(normLabel(a.label), normLabel(b.label)),
   );
 }
 
+// Every line keeps its own ending ('' after the last line), so a file that mixes CRLF and LF
+// is written back as it was. New lines take the ending of the line above them.
 function splitLines(text) {
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
-  const lines = text.split(/\r?\n/);
+  const parts = text.split(/(\r?\n)/);
+  const lines = parts.filter((_, i) => i % 2 === 0);
+  const endings = parts.filter((_, i) => i % 2 === 1);
   let finalNewline = false;
   if (lines.length > 1 && lines[lines.length - 1] === '') {
     lines.pop();
     finalNewline = true;
+  } else {
+    endings.push('');
   }
-  return { lines, eol, finalNewline };
+  return { lines, endings, eol, finalNewline };
+}
+
+// ---------------------------------------------------------------------------
+// Block scanner
+
+const SCAN_ITEM_RE = /^(?:[*+-]|(\d{1,9})[.)])(?=[ \t]|$)/;
+const SCAN_FENCE_RE = /^(`{3,}|~{3,})(.*)$/;
+const SCAN_BREAK_RE = /^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const SCAN_DEFINITION_RE =
+  /^\[(?:[^[\]\\]|\\.)+\]:[ \t]*(?:<[^<>]*>|[^\s<]\S*)(?:[ \t]+("[^"]*"|'[^']*'|\([^()]*\)))?$/;
+const SCAN_TITLE_RE = /^(?:"[^"]*"|'[^']*'|\([^()]*\))$/;
+// The start and the end of each kind of HTML block, in the order of the CommonMark list.
+// A `null` end means that the block runs to the next blank line.
+const SCAN_HTML = [
+  [
+    /^<(?:script|pre|style|textarea)(?:[\s>]|$)/i,
+    /<\/(?:script|pre|style|textarea)>/i,
+  ],
+  [/^<!--/, /-->/],
+  [/^<\?/, /\?>/],
+  [/^<![A-Za-z]/, />/],
+  [/^<!\[CDATA\[/, /\]\]>/],
+  [
+    /^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:\s|\/?>|$)/i,
+    null,
+  ],
+];
+// A line that holds one complete tag starts an HTML block too, but not inside a paragraph.
+const SCAN_TAG_RE =
+  /^(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:@#][\w.:@-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*\/?>|<\/[A-Za-z][A-Za-z0-9-]*\s*>)\s*$/;
+
+// Turn leading tabs into spaces, with tab stops every 4 columns, for text at `column`.
+function expandIndent(text, column) {
+  const [lead] = /^[ \t]*/.exec(text);
+  if (!lead.includes('\t')) return text;
+  let width = 0;
+  for (const ch of lead) width += ch === '\t' ? 4 - ((column + width) % 4) : 1;
+  return ' '.repeat(width) + text.slice(lead.length);
+}
+
+// Report the block that holds each line, as CommonMark parses blocks, so code and HTML are
+// never read as prose, also inside list items and blockquotes.
+// Each line gets { kind, text, depth, start }:
+// * kind: 'blank', 'fence', 'code' (an indented code block), 'html', 'heading', 'setext' (an
+//   underline), 'break' (a thematic break or a `:::` line), 'text', or 'front' (before `from`).
+// * text: the line after its list and quote markers. depth: how many of them hold the line.
+// * start: the index of the first line of the fence, the HTML block, or the paragraph. For an
+//   underline, it is the first line of the heading text, after any link definitions.
+// `unclosed` is the index of a top-level fence or HTML block that is never closed, or -1.
+function scanBlocks(lines, from = 0) {
+  const blocks = [];
+  let open = []; // The list items ({ width }) and quotes ({ quote }) that hold the line.
+  let leaf = null; // The open fence, indented code, HTML block, or paragraph.
+  for (let i = 0; i < lines.length; i += 1) {
+    if (i < from) {
+      blocks.push({ kind: 'front', text: lines[i], depth: 0, start: 0 });
+      continue;
+    }
+    let column = 0;
+    let text = expandIndent(lines[i], 0);
+    const take = (count) => {
+      column += count;
+      text = expandIndent(text.slice(count), column);
+    };
+    const indent = () => /^ */.exec(text)[0].length;
+    const isBlank = () => /^[ \t]*$/.test(text);
+    const add = (kind, start = i) =>
+      blocks.push({ kind, text, depth: open.length, start });
+
+    // Find the open containers that still hold this line.
+    let held = 0;
+    for (; held < open.length; held += 1) {
+      const container = open[held];
+      if (container.quote) {
+        if (indent() > 3 || text[indent()] !== '>') break;
+        take(indent() + 1);
+        if (text[0] === ' ') take(1);
+      } else if (isBlank()) {
+        if (container.empty) break;
+        take(Math.min(indent(), container.width));
+      } else if (indent() >= container.width) {
+        take(container.width);
+        container.empty = false;
+      } else break;
+    }
+    const inside = held === open.length;
+    // Only a paragraph can go on without the markers of its containers.
+    if (!inside && !leaf?.paragraph) leaf = null;
+
+    if (leaf?.fence) {
+      add('fence', leaf.start);
+      const close = SCAN_FENCE_RE.exec(text.trimStart());
+      if (
+        close &&
+        indent() <= 3 &&
+        close[1][0] === leaf.fence[0] &&
+        close[1].length >= leaf.fence.length &&
+        /^[ \t]*$/.test(close[2])
+      ) {
+        leaf = null;
+      }
+      continue;
+    }
+    if (leaf?.html && (leaf.end || !isBlank())) {
+      add('html', leaf.start);
+      if (leaf.end?.test(text)) leaf = null;
+      continue;
+    }
+    if (isBlank()) {
+      open = open.slice(0, held);
+      if (!leaf?.code) leaf = null;
+      add('blank');
+      continue;
+    }
+    if (leaf?.code && indent() > 3) {
+      add('code', leaf.start);
+      continue;
+    }
+
+    // A title may follow its link definition on the next line.
+    if (leaf?.untitled && inside && SCAN_TITLE_RE.test(text.trim())) {
+      add('text');
+      leaf = { paragraph: true, start: i + 1, untitled: false };
+      continue;
+    }
+    // After link definitions alone, the next line starts a new block.
+    let paragraph = leaf?.paragraph && leaf.start < i ? leaf : null;
+    leaf = null;
+    // A new block closes the open paragraph, and the containers that do not hold the line.
+    const begin = () => {
+      open = open.slice(0, held);
+      paragraph = null;
+    };
+    while (blocks.length === i) {
+      const pad = indent();
+      const body = text.slice(pad);
+      if (pad > 3) {
+        if (paragraph) break;
+        begin();
+        add('code');
+        leaf = { code: true, start: i };
+        break;
+      }
+      const fence = SCAN_FENCE_RE.exec(body);
+      const html = SCAN_HTML.find(([start]) => start.test(body));
+      const item = SCAN_ITEM_RE.exec(body);
+      const isEmptyItem =
+        item !== null && /^[ \t]*$/.test(body.slice(item[0].length));
+      if (body[0] === '>') {
+        begin();
+        take(pad + 1);
+        if (text[0] === ' ') take(1);
+        open.push({ quote: true });
+        held = open.length;
+        if (isBlank()) add('blank');
+      } else if (/^#{1,6}(?:[ \t]|$)/.test(body)) {
+        begin();
+        add('heading');
+      } else if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) {
+        begin();
+        add('fence');
+        leaf = { fence: fence[1], start: i };
+      } else if (html || (!paragraph && SCAN_TAG_RE.test(body))) {
+        begin();
+        add('html');
+        const end = html?.[1] ?? null;
+        if (!end?.test(body)) leaf = { html: true, end, start: i };
+      } else if (paragraph && inside && /^(?:=+|-+)[ \t]*$/.test(body)) {
+        add('setext', paragraph.start);
+        paragraph = null;
+      } else if (SCAN_BREAK_RE.test(body) || body.startsWith(':::')) {
+        begin();
+        add('break');
+      } else if (
+        item &&
+        // Only a bullet or a 1 with text after it can start a list inside a paragraph.
+        !(paragraph && inside && (isEmptyItem || Number(item[1] ?? 1) !== 1))
+      ) {
+        begin();
+        take(pad + item[0].length);
+        const gap = indent();
+        const padding = isEmptyItem || gap > 4 ? 1 : gap;
+        take(Math.min(gap, padding));
+        open.push({
+          width: pad + item[0].length + padding,
+          empty: isEmptyItem,
+        });
+        held = open.length;
+        if (isEmptyItem) add('blank');
+      } else break;
+    }
+    if (blocks.length > i) continue;
+
+    // Paragraph text. Link definitions at its start are not part of the paragraph.
+    if (!paragraph) {
+      begin();
+      paragraph = { paragraph: true, start: i, untitled: false };
+    }
+    if (paragraph.start === i) {
+      const definition = SCAN_DEFINITION_RE.exec(text.trim());
+      if (definition) paragraph.start = i + 1;
+      paragraph.untitled = definition !== null && !definition[1];
+    }
+    leaf = paragraph;
+    add('text', Math.min(paragraph.start, i));
+  }
+  const unclosed =
+    leaf && open.length === 0 && (leaf.fence || leaf.end) ? leaf.start : -1;
+  return { blocks, unclosed };
 }
 
 // ---------------------------------------------------------------------------
@@ -336,8 +495,9 @@ function findBacktickClose(line, from, run) {
 }
 
 // Marks inline code spans, HTML comments, inline HTML tags, and email autolinks.
-// Returns whether the line ends inside an HTML comment.
-function maskLine(line, mask, startsInComment) {
+// `closesLater` says whether a later line of the paragraph holds `-->`; without one, an open
+// `<!--` is plain text. Returns whether the line ends inside an HTML comment.
+function maskLine(line, mask, startsInComment, closesLater) {
   let inComment = startsInComment;
   let i = 0;
   while (i < line.length) {
@@ -370,7 +530,10 @@ function maskLine(line, mask, startsInComment) {
       continue;
     }
     if (c === '<') {
-      if (line.startsWith('<!--', i)) {
+      if (
+        line.startsWith('<!--', i) &&
+        (closesLater || line.includes('-->', i + 4))
+      ) {
         mask.fill(1, i, i + 4);
         i += 4;
         inComment = true;
@@ -394,8 +557,10 @@ function maskLine(line, mask, startsInComment) {
   return inComment;
 }
 
-function parseDefinition(line) {
-  const m = DEF_RE.exec(line);
+// Parses the definition that starts at `lines[i]`, or returns null. `stop` is the line after
+// the last line that it may use, and `span` counts the lines that it does use.
+function parseDefinition(lines, i, stop = i + 1) {
+  const m = DEF_RE.exec(lines.slice(i, stop).join('\n'));
   if (!m || m[1].startsWith('^')) return null;
   const destRaw = m[2];
   const dest =
@@ -407,27 +572,14 @@ function parseDefinition(line) {
     norm: normLabel(m[1]),
     dest,
     titleRaw: m[3] ?? null,
+    idx: i,
+    span: m[0].replace(/\n$/, '').split('\n').length,
   };
-}
-
-function isParagraphLine(line) {
-  return (
-    !isBlank(line) &&
-    !ATX_RE.test(line) &&
-    !SETEXT_RE.test(line) &&
-    !LIST_RE.test(line) &&
-    !/^\s*>/.test(line) &&
-    !/^\s*</.test(line) &&
-    !line.includes('|') &&
-    !fenceOpen(line) &&
-    !parseDefinition(line)
-  );
 }
 
 function analyzeStructure(lines) {
   const n = lines.length;
   const scannable = new Array(n).fill(false);
-  const structural = new Array(n).fill(false);
   const masks = new Array(n).fill(null);
 
   let start = 0;
@@ -442,127 +594,71 @@ function analyzeStructure(lines) {
   }
 
   const warnings = [];
-  let fence = null;
+  const { blocks, unclosed } = scanBlocks(lines, start);
+  // Only some renderers know `:::` containers, and the others read the line as paragraph text.
+  // So a definition or a heading right below one counts only with a blank line between them.
+  const isContainer = (line) => /^ {0,3}:{3,}/.test(line);
+  const isCode = (kind) => ['front', 'fence', 'code', 'html'].includes(kind);
+  const closesLater = (i) => {
+    let k = i + 1;
+    while (k < n && blocks[k].kind === 'text' && blocks[k].start < k) {
+      if (lines[k].includes('-->')) return true;
+      k += 1;
+    }
+    return false;
+  };
   let inComment = false;
-  const listBase = createListTracker();
-  // An HTML comment that starts a line is an HTML block, which ends on the line holding `-->`.
-  // The line after that end can start a definition, unlike the line after paragraph text.
-  const commentBlockEnd = new Uint8Array(n);
-  let inCommentBlock = false;
   for (let i = start; i < n; i += 1) {
-    const line = lines[i];
-    if (fence) {
-      // A fence inside a blockquote reads past the quote markers, and ends with the quote.
-      const quoted = stripQuotes(line, fence.depth);
-      if (quoted.depth === fence.depth) {
-        if (isFenceClose(quoted.rest, fence)) fence = null;
-        continue;
-      }
-      fence = null;
-    }
-    if (inCommentBlock || (!inComment && COMMENT_BLOCK_RE.test(line))) {
-      inCommentBlock = !line.includes('-->');
-      if (!inCommentBlock) commentBlockEnd[i] = 1;
-    }
-    if (!inComment) {
-      const { depth, rest } = stripQuotes(line);
-      const open = fenceOpen(rest, listBase(rest));
-      if (open) {
-        fence = { ...open, depth, idx: i };
-        continue;
-      }
-    }
-    const startedInComment = inComment;
-    const mask = new Uint8Array(line.length);
-    inComment = maskLine(line, mask, inComment);
-    masks[i] = mask;
+    if (isCode(blocks[i].kind)) continue;
+    masks[i] = new Uint8Array(lines[i].length);
+    inComment = maskLine(lines[i], masks[i], inComment, closesLater(i));
     scannable[i] = true;
-    structural[i] = !startedInComment;
   }
 
-  // A fence that is never closed turns the rest of the file into code, so definitions
-  // that would go at the end of the file go above the fence instead.
+  // A fence or an HTML block that is never closed takes the rest of the file, so definitions
+  // that would go at the end of the file go above it instead.
   let bodyEnd = n;
-  if (fence && fence.depth === 0) {
-    bodyEnd = fence.idx;
+  if (unclosed !== -1) {
+    bodyEnd = unclosed;
+    const isFence = blocks[unclosed].kind === 'fence';
     warnings.push({
-      line: fence.idx + 1,
-      message:
-        'code fence is never closed, so Markdown renders the rest of the file as code; definitions go above it',
+      line: unclosed + 1,
+      message: `${isFence ? 'code fence' : 'HTML block'} is never closed, so Markdown renders the rest of the file as ${isFence ? 'code' : 'HTML'}; definitions go above it`,
     });
   }
 
-  const headings = [];
-  const headingLines = new Set();
-  for (let i = 0; i < n; i += 1) {
-    if (!structural[i]) continue;
-    const atx = ATX_RE.exec(lines[i]);
-    if (atx) {
-      headings.push({ idx: i, level: atx[1].length, end: i, setext: false });
-      headingLines.add(i);
-      continue;
-    }
-    if (
-      SETEXT_RE.test(lines[i]) &&
-      i > 0 &&
-      structural[i - 1] &&
-      !headingLines.has(i - 1) &&
-      isParagraphLine(lines[i - 1])
-    ) {
-      let s = i - 1;
-      while (
-        s - 1 >= 0 &&
-        structural[s - 1] &&
-        !headingLines.has(s - 1) &&
-        isParagraphLine(lines[s - 1])
-      ) {
-        s -= 1;
-      }
-      const level = lines[i].trim()[0] === '=' ? 1 : 2;
-      headings.push({ idx: s, level, end: i, setext: true });
-      for (let k = s; k <= i; k += 1) headingLines.add(k);
-    }
-  }
-  headings.sort((a, b) => a.idx - b.idx);
-
-  const tocRanges = findTocRanges(lines, headings, n);
-  const inToc = new Uint8Array(n);
-  for (const range of tocRanges) inToc.fill(1, range.start, range.stop);
-
+  // CommonMark: a definition cannot interrupt a paragraph, so definitions are only the first
+  // lines of a paragraph.
   const defByLine = new Map();
   const primaryDefs = [];
   const firstDefByNorm = new Map();
-  // CommonMark: a definition cannot interrupt a paragraph, so a definition line must
-  // follow the start of the body, a blank line, a heading, a fence, a thematic break,
-  // the end of an HTML comment block, or another definition.
-  const canStartDefinition = (i) => {
-    if (i <= start) return true;
-    const prev = i - 1;
-    return (
-      isBlank(lines[prev]) ||
-      !scannable[prev] ||
-      defByLine.has(prev) ||
-      headingLines.has(prev) ||
-      commentBlockEnd[prev] === 1 ||
-      (structural[prev] && THEMATIC_BREAK_RE.test(lines[prev]))
-    );
-  };
-  for (let i = 0; i < n; i += 1) {
-    if (!structural[i] || headingLines.has(i)) continue;
-    const def = parseDefinition(lines[i]);
-    if (!def) continue;
-    if (!canStartDefinition(i)) {
-      warnings.push({
-        line: i + 1,
-        message: `[${def.label}]: looks like a definition but follows paragraph text, so Markdown renders it as text; left unchanged`,
-      });
-      continue;
+  const duplicates = new Set();
+  let afterContainer = false;
+  for (let i = start; i < n; i += 1) {
+    const { kind, start: blockStart } = blocks[i];
+    if (kind !== 'text') afterContainer = isContainer(lines[i]);
+    const inTextBlock = kind === 'text' && (blockStart < i || afterContainer);
+    const inHtmlBlock = kind === 'html' && !/^\s*<!--/.test(lines[blockStart]);
+    if (inTextBlock || inHtmlBlock) {
+      const def = parseDefinition(lines, i);
+      if (def) {
+        warnings.push({
+          line: i + 1,
+          message: `[${def.label}]: looks like a definition but ${inHtmlBlock ? 'is inside an HTML block' : 'follows paragraph text'}, so Markdown renders it as text; left unchanged`,
+        });
+      }
     }
-    def.idx = i;
-    defByLine.set(i, def);
+    if (kind !== 'text' || inTextBlock) continue;
+    let stop = i + 1;
+    while (stop < n && blocks[stop].kind === 'text') stop += 1;
+    const def = parseDefinition(lines, i, stop);
+    if (!def) continue;
+    for (let k = 0; k < def.span; k += 1) defByLine.set(i + k, def);
+    i += def.span - 1;
     if (firstDefByNorm.has(def.norm)) {
+      duplicates.add(def.norm);
       warnings.push({
-        line: i + 1,
+        line: def.idx + 1,
         message: `duplicate definition [${def.label}] is ignored by Markdown renderers; kept in place`,
       });
       continue;
@@ -571,7 +667,31 @@ function analyzeStructure(lines) {
     primaryDefs.push(def);
   }
 
+  const headings = [];
+  for (let i = start; i < n; i += 1) {
+    const { kind, depth, start: idx } = blocks[i];
+    if (depth > 0) continue;
+    if (kind === 'heading') {
+      const level = ATX_RE.exec(lines[i])[1].length;
+      headings.push({ idx: i, level, end: i, setext: false });
+    } else if (
+      kind === 'setext' &&
+      !defByLine.has(idx) &&
+      !isContainer(lines[idx - 1] ?? '') &&
+      // A table with one column can look like a heading, so a row is never one.
+      !lines.slice(idx, i).some((line) => line.includes('|'))
+    ) {
+      const level = lines[i].trim()[0] === '=' ? 1 : 2;
+      headings.push({ idx, level, end: i, setext: true });
+    }
+  }
+
+  const tocRanges = findTocRanges(lines, headings, n);
+  const inToc = new Uint8Array(n);
+  for (const range of tocRanges) inToc.fill(1, range.start, range.stop);
+
   return {
+    blocks,
     scannable,
     masks,
     bodyEnd,
@@ -581,6 +701,7 @@ function analyzeStructure(lines) {
     defByLine,
     primaryDefs,
     firstDefByNorm,
+    duplicates,
     warnings,
   };
 }
@@ -792,6 +913,11 @@ function scanLinks(lines, struct, reserved) {
         warnings.push({
           line: occ.line + 1,
           message: `title ${occ.titleRaw} dropped because [${existing}] already defines this URL`,
+        });
+      } else if (knownTitle && !occ.titleRaw) {
+        warnings.push({
+          line: occ.line + 1,
+          message: `this link had no title, and now gets ${knownTitle} from [${existing}], which defines the same URL`,
         });
       }
       return existing;
@@ -1080,9 +1206,42 @@ function planDefinitions(lines, struct, scan, placement) {
     while (s - 1 >= 0 && struct.defByLine.has(s - 1) && !struct.inToc[s - 1]) {
       s -= 1;
     }
-    tails.set(P, { start: s, end: j });
     for (let k = s; k <= j; k += 1) tailOfLine.set(k, P);
+    // Only one-line definitions outside lists and quotes can be sorted line by line.
+    let first = j + 1;
+    while (
+      first - 1 >= s &&
+      struct.blocks[first - 1].depth === 0 &&
+      struct.defByLine.get(first - 1).span === 1
+    ) {
+      first -= 1;
+    }
+    if (first <= j) tails.set(P, { start: first, end: j });
   }
+
+  const tailAt = (idx) => {
+    const tail = tails.get(tailOfLine.get(idx));
+    return tail && idx >= tail.start ? tail : undefined;
+  };
+
+  // Definitions can be all that separates two lists, quotes, or indented code blocks, which
+  // would become one block without them.
+  const separatesBlocks = (idx) => {
+    const skip = (i) =>
+      i in lines && (isBlank(lines[i]) || struct.defByLine.has(i));
+    const joins = (i) =>
+      struct.blocks[i].depth > 0 || struct.blocks[i].kind === 'code';
+    let above = idx;
+    let below = idx;
+    while (skip(above)) above -= 1;
+    while (skip(below)) below += 1;
+    return (
+      above in lines &&
+      below in lines &&
+      joins(above) &&
+      (joins(below) || /^[ \t]/.test(lines[below]))
+    );
+  };
 
   const warnings = [];
   const relocations = [];
@@ -1102,6 +1261,20 @@ function planDefinitions(lines, struct, scan, placement) {
     if (def.dest.startsWith('#') || struct.inToc[def.idx]) continue;
     const target = boundaryOf(first);
     if (tailOfLine.get(def.idx) === target) continue;
+    const pinned = struct.duplicates.has(def.norm)
+      ? 'its label is defined more than once, and a move could change which definition wins'
+      : def.span > 1
+        ? `it spans ${def.span} lines`
+        : separatesBlocks(def.idx)
+          ? 'a move would join the blocks above and below it'
+          : null;
+    if (pinned) {
+      warnings.push({
+        line: def.idx + 1,
+        message: `definition [${def.label}] belongs at ${describe(target)}, but ${pinned}; kept in place, so move it by hand`,
+      });
+      continue;
+    }
     moving.set(def.idx, target);
     relocations.push({
       line: def.idx + 1,
@@ -1131,8 +1304,7 @@ function planDefinitions(lines, struct, scan, placement) {
 
   const affected = new Set(incoming.keys());
   for (const idx of moving.keys()) {
-    const P = tailOfLine.get(idx);
-    if (P !== undefined) affected.add(P);
+    if (tailAt(idx)) affected.add(tailOfLine.get(idx));
   }
 
   const rewrites = new Map();
@@ -1168,7 +1340,7 @@ function planDefinitions(lines, struct, scan, placement) {
     }
   }
   for (const idx of moving.keys()) {
-    if (!tailOfLine.has(idx)) removed.add(idx);
+    if (!tailAt(idx)) removed.add(idx);
   }
 
   // Drop the blank line left above a removed definition block.
@@ -1194,24 +1366,27 @@ function planDefinitions(lines, struct, scan, placement) {
   return { rewrites, inserts, removed, relocations, warnings };
 }
 
-function render(lines, replaced, plan) {
+function render({ lines, endings, eol, finalNewline }, replaced, plan) {
   const out = [];
+  const push = (text, ending) => out.push({ text, ending: ending || eol });
   for (let i = 0; i < lines.length; i += 1) {
     const rewrite = plan.rewrites.get(i);
     if (rewrite) {
-      out.push(...rewrite.lines);
+      for (const line of rewrite.lines) push(line, endings[i]);
       i = rewrite.end;
       continue;
     }
     if (plan.removed.has(i)) continue;
-    out.push(replaced.get(i) ?? lines[i]);
+    push(replaced.get(i) ?? lines[i], endings[i]);
     const insert = plan.inserts.get(i);
     if (insert) {
-      out.push('', ...insert.lines);
-      if (insert.blankAfter) out.push('');
+      push('', endings[i]);
+      for (const line of insert.lines) push(line, endings[i]);
+      if (insert.blankAfter) push('', endings[i]);
     }
   }
-  return out;
+  if (!finalNewline && out.length > 0) out[out.length - 1].ending = '';
+  return out.map(({ text, ending }) => text + ending).join('');
 }
 
 // ---------------------------------------------------------------------------
@@ -1219,7 +1394,10 @@ function render(lines, replaced, plan) {
 // ---------------------------------------------------------------------------
 
 export function convertMarkdown(text, { placement = 'section' } = {}) {
-  const { lines, eol, finalNewline } = splitLines(text);
+  // A byte order mark is not part of the first line.
+  const bom = text.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const source = splitLines(text.slice(bom.length));
+  const { lines } = source;
   const struct = analyzeStructure(lines);
   // First pass: find labels that references already use without a definition,
   // so a new definition never silently turns them into links.
@@ -1229,8 +1407,7 @@ export function convertMarkdown(text, { placement = 'section' } = {}) {
   );
   const scan = scanLinks(lines, struct, reserved);
   const plan = planDefinitions(lines, struct, scan, placement);
-  const outLines = render(lines, scan.replaced, plan);
-  const output = outLines.join(eol) + (finalNewline ? eol : '');
+  const output = bom + render(source, scan.replaced, plan);
   const warnings = [
     ...struct.warnings,
     ...scan.warnings,
@@ -1257,6 +1434,19 @@ function describeConversion(c) {
   return `line ${c.line}: ${c.from} -> ${c.to}`;
 }
 
+// Reads a file as strict UTF-8, so a file in another encoding is never rewritten with
+// replacement characters. The byte order mark is kept in the text.
+function readText(file) {
+  const bytes = readFileSync(file);
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+      bytes,
+    );
+  } catch {
+    throw new Error('the file is not valid UTF-8, so no file was changed');
+  }
+}
+
 function main() {
   let args;
   try {
@@ -1273,7 +1463,7 @@ function main() {
   const inputs = [];
   for (const file of args.files) {
     try {
-      inputs.push({ file, text: readFileSync(file, 'utf8') });
+      inputs.push({ file, text: readText(file) });
     } catch (error) {
       console.error(`❌ Cannot read ${file}: ${error.message}`);
       process.exit(2);
@@ -1283,9 +1473,19 @@ function main() {
   const report = args.stdout ? console.error : console.log;
   const results = [];
   let pending = 0;
+  let writeFailed = false;
   for (const { file, text } of inputs) {
     const result = convertMarkdown(text, { placement: args.placement });
     const display = relative(process.cwd(), file) || file;
+    if (args.write && result.changed) {
+      try {
+        writeFileSync(file, result.output);
+      } catch (error) {
+        console.error(`❌ Cannot write ${display}: ${error.message}`);
+        writeFailed = true;
+        continue;
+      }
+    }
     results.push({
       file: display,
       changed: result.changed,
@@ -1293,7 +1493,6 @@ function main() {
       relocations: result.relocations,
       warnings: result.warnings,
     });
-    if (args.write && result.changed) writeFileSync(file, result.output);
     if (args.stdout) process.stdout.write(result.output);
     if (result.changed) pending += 1;
     if (args.json) continue;
@@ -1332,7 +1531,10 @@ function main() {
         : '✅ Every file already uses reference links.',
     );
   }
-  if (!args.write && !args.stdout && pending > 0) process.exit(1);
+  // Set the exit code instead of calling process.exit(), which would cut off output that a
+  // pipe has not read yet.
+  if (writeFailed) process.exitCode = 2;
+  else if (!args.write && !args.stdout && pending > 0) process.exitCode = 1;
 }
 
 if (

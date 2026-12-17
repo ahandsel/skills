@@ -7,6 +7,10 @@
 // Output:
 // * node:test results; CLI tests create and remove their own temporary folder.
 // Version history:
+// * v1.4 - 2026-12-17 - Add tests for fences on list item lines, indented code, HTML blocks,
+//   definitions that stay in place, input that is not UTF-8, byte order marks, mixed line
+//   endings, write errors, and large piped output, and for TOML front matter, footnotes, fence
+//   closers, long labels, and empty destinations, which no test covered.
 // * v1.3 - 2026-12-08 - Add tests for a code span at the start of a line, fence indentation,
 //   fences inside blockquotes, an unclosed final fence, and autolink text with emphasis characters.
 // * v1.2 - 2026-12-08 - Add tests for definition lines under paragraph text and for link text
@@ -16,7 +20,13 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -968,4 +978,380 @@ test('an autolink with emphasis characters gets escaped link text', () => {
       '[https://example.com/\\*star\\*/\\_under\\_/]: https://example.com/*star*/_under_/',
     ),
   );
+});
+
+test('a code fence on a list item line is code, and the text after it is not', () => {
+  for (const block of [
+    ['1. ```bash', '   handlers[name](event)', '   ```'],
+    ['- ```js', '  handlers[name](event)', '  ```'],
+    ['* Step', '  1. ~~~sh', '     handlers[name](event)', '     ~~~'],
+    ['- - ```', '    handlers[name](event)', '    ```'],
+    ['1. ````md', '   ```', '   handlers[name](event)', '   `````'],
+    ['1. ~~~', '   ```', '   handlers[name](event)', '   ~~~'],
+  ]) {
+    const { output } = convert(
+      md('# T', '', ...block, '', 'See [a](https://a.example).'),
+    );
+    assert.equal(
+      output,
+      md('# T', '', ...block, '', 'See [a][].', '', '[a]: https://a.example'),
+    );
+  }
+});
+
+test('only a matching fence closes a code block', () => {
+  const code = [
+    '````md',
+    '```',
+    '[a](https://a.example)',
+    '~~~~',
+    '[b](https://b.example)',
+    '````js',
+    '[d](https://d.example)',
+    '````',
+  ];
+  const { output } = convert(md(...code, '', '[c](https://c.example)'));
+  assert.equal(output, md(...code, '', '[c][]', '', '[c]: https://c.example'));
+});
+
+test('links in an indented code block stay unchanged', () => {
+  const code = ['    handlers[name](event)', '', '    [a](https://a.example)'];
+  const { output } = convert(
+    md(
+      'Text.',
+      '',
+      ...code,
+      '',
+      '* Item',
+      '',
+      ...code.map((line) => `  ${line}`),
+    ),
+  );
+  assert.equal(
+    output,
+    md(
+      'Text.',
+      '',
+      ...code,
+      '',
+      '* Item',
+      '',
+      ...code.map((line) => `  ${line}`),
+    ),
+  );
+});
+
+test('HTML blocks stay unchanged', () => {
+  for (const block of [
+    ['<script setup>', 'handlers[key](e)', '', 'handlers[key](e)', '</script>'],
+    ['<style>', 'a[href](b)', '</style>'],
+    ['<pre>', 'handlers[key](e)', '', '# handlers[key](e)', '</pre>'],
+    ['<textarea>', 'handlers[key](e)', '</textarea>'],
+    ['<div>', '[a](https://a.example)', '</div>'],
+  ]) {
+    const input = md('# T', '', ...block);
+    assert.equal(convert(input).output, input);
+    // Markdown after the block is still converted.
+    assert.equal(
+      convert(md(...block, '', '[z](https://z.example)')).output,
+      md(...block, '', '[z][]', '', '[z]: https://z.example'),
+    );
+  }
+  const { output } = convert(
+    md('<details>', '', '[a](https://a.example)', '', '</details>'),
+  );
+  assert.match(output, /^\[a\]\[\]$/m);
+});
+
+test('an unclosed HTML block gets a warning, and definitions go above it', () => {
+  const { output, warnings } = convert(
+    md('See [a](https://a.example).', '', '<!-- open', '', 'more'),
+  );
+  assert.equal(
+    output,
+    md('See [a][].', '', '[a]: https://a.example', '', '<!-- open', '', 'more'),
+  );
+  assert.match(warnings[0].message, /HTML block is never closed/);
+});
+
+test('a <!-- that the paragraph never closes is text, and links after it convert', () => {
+  const { output } = convert(
+    md(
+      'Type <!-- to open a comment, see [a](https://a.example).',
+      '',
+      '[b](https://b.example)',
+    ),
+  );
+  assert.match(output, /see \[a\]\[\]\./);
+  assert.match(output, /^\[b\]\[\]$/m);
+});
+
+test('a definition with a duplicate label never moves', () => {
+  const input = md(
+    '# One',
+    '',
+    '[a]: https://one.example',
+    '',
+    '# Two',
+    '',
+    'See [a].',
+    '',
+    '[a]: https://two.example',
+  );
+  const { output, warnings } = convert(input);
+  assert.equal(output, input);
+  assert.ok(
+    warnings.some((w) => w.line === 3 && /more than once/.test(w.message)),
+  );
+});
+
+test('sorting a block keeps the order of two definitions of one label', () => {
+  const { output } = convert(
+    md(
+      'See [a], [0](https://zero.example).',
+      '',
+      '[a]: https://one.example',
+      '[A]: https://two.example',
+    ),
+  );
+  assert.equal(
+    output,
+    md(
+      'See [a], [0][].',
+      '',
+      '[0]: https://zero.example',
+      '[a]: https://one.example',
+      '[A]: https://two.example',
+    ),
+  );
+});
+
+test('a definition that spans two lines stays in one piece', () => {
+  const title = ['[a]: https://a.example', '  "Title"'];
+  const url = ['[b]:', '<https://b.example>'];
+  const input = md(
+    '# One',
+    '',
+    ...title,
+    '',
+    ...url,
+    '',
+    '# Two',
+    '',
+    'See [a] and [b].',
+  );
+  const { output, relocations, warnings } = convert(input);
+  assert.equal(output, input);
+  assert.equal(relocations.length, 0);
+  assert.equal(
+    warnings.filter((w) => /spans 2 lines/.test(w.message)).length,
+    2,
+  );
+
+  const added = convert(md('See [a], [c](https://c.example).', '', ...title));
+  assert.equal(
+    added.output,
+    md('See [a], [c][].', '', ...title, '', '[c]: https://c.example'),
+  );
+});
+
+test('a definition between two lists stays, because a move would join them', () => {
+  const input = md(
+    '- one',
+    '',
+    '[a]: https://a.example',
+    '',
+    '- two',
+    '',
+    '# Next',
+    '',
+    '[a]',
+  );
+  const { output, warnings } = convert(input);
+  assert.equal(output, input);
+  assert.ok(warnings.some((w) => w.line === 3 && /would join/.test(w.message)));
+});
+
+test('a line that continues a list item or a quote above --- is not a heading', () => {
+  for (const first of ['- item', '> quote', '1. item']) {
+    const { output } = convert(
+      md(`${first} [a](https://a.example)`, '   continued', '---', '', 'Text.'),
+    );
+    assert.equal(
+      output,
+      md(
+        `${first} [a][]`,
+        '   continued',
+        '---',
+        '',
+        'Text.',
+        '',
+        '[a]: https://a.example',
+      ),
+    );
+  }
+});
+
+test('a link that gains a title from another link gets a warning', () => {
+  const { warnings } = convert(
+    md('[a](https://a.example "T") and [b](https://a.example)'),
+  );
+  assert.equal(warnings.length, 1);
+  assert.match(
+    warnings[0].message,
+    /had no title, and now gets "T" from \[a\]/,
+  );
+});
+
+test('a dropped title gets a warning', () => {
+  const { warnings } = convert(
+    md('[a](https://a.example "T") and [b](https://a.example "U")'),
+  );
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0].message, /title "U" dropped/);
+});
+
+test('TOML front matter, footnotes, and empty destinations stay unchanged', () => {
+  const input = md(
+    '+++',
+    'link = "[x](https://x.example)"',
+    '+++',
+    '',
+    'Text[^1] and [empty]().',
+    '',
+    '[^1]: https://note.example',
+  );
+  assert.equal(convert(input).output, input);
+  const { output } = convert(input + md('', '[a](https://a.example)'));
+  assert.match(output, /^\[a\]\[\]$/m);
+});
+
+test('a footnote never joins a block of definitions', () => {
+  const { output } = convert(
+    md('See [z](https://z.example).[^1]', '', '[^1]: https://note.example'),
+  );
+  assert.equal(
+    output,
+    md(
+      'See [z][].[^1]',
+      '',
+      '[^1]: https://note.example',
+      '',
+      '[z]: https://z.example',
+    ),
+  );
+});
+
+test('a definition or a heading right below a ::: line counts as text', () => {
+  const input = md('::: tip', '[a]: https://a.example', ':::', '', 'See [a].');
+  const { output, warnings } = convert(input);
+  assert.equal(output, input);
+  assert.match(warnings[0].message, /follows paragraph text/);
+  assert.equal(
+    convert(md('[z](https://z.example)', '::: tip', 'Title', '---', '', 'End.'))
+      .output,
+    md(
+      '[z][]',
+      '::: tip',
+      'Title',
+      '---',
+      '',
+      'End.',
+      '',
+      '[z]: https://z.example',
+    ),
+  );
+});
+
+test('a label over 999 characters falls back to a slug', () => {
+  const long = 'word '.repeat(250).trim();
+  const { output } = convert(md(`[${long}](https://a.example)`));
+  assert.match(output, /\]\[word-word-word-word\]$/m);
+});
+
+test('a byte order mark does not hide the front matter, and stays', () => {
+  const input = '\uFEFF---\nhome: "[x](https://x.example)"\n---\n\nText.\n';
+  assert.equal(convert(input).output, input);
+  assert.equal(
+    convert(input + '\n[a](https://a.example)\n').output,
+    `${input}\n[a][]\n\n[a]: https://a.example\n`,
+  );
+});
+
+test('mixed line endings and a missing final newline stay as they are', () => {
+  const clean = 'One.\r\n\nTwo.\n\r\nThree.';
+  assert.equal(convertMarkdown(clean).changed, false);
+  assert.equal(
+    convert(
+      'See [a](https://a.example).\n\r\n# Two\r\n\r\nText [b](https://b.example)',
+    ).output,
+    'See [a][].\n\n[a]: https://a.example\n\r\n# Two\r\n\r\nText [b][]\r\n\r\n[b]: https://b.example',
+  );
+});
+
+test('CLI refuses a file that is not UTF-8 and changes no file', () => {
+  const root = tempDir();
+  const bytes = Buffer.concat([
+    Buffer.from('[a](https://a.example) '),
+    Buffer.from([0x93, 0xfa, 0x96, 0x7b]), // Shift_JIS
+  ]);
+  writeFileSync(join(root, 'good.md'), '[a](https://a.example)\n');
+  writeFileSync(join(root, 'sjis.md'), bytes);
+  const result = run(root, '--write', 'good.md', 'sjis.md');
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /sjis\.md: the file is not valid UTF-8/);
+  assert.deepEqual(readFileSync(join(root, 'sjis.md')), bytes);
+  assert.equal(
+    readFileSync(join(root, 'good.md'), 'utf8'),
+    '[a](https://a.example)\n',
+  );
+});
+
+// Root can write to a read-only file, so the check needs another user.
+const isRoot = process.getuid?.() === 0;
+
+test(
+  'CLI exits 2 when a file cannot be written, and writes the other files',
+  { skip: isRoot },
+  () => {
+    const root = tempDir();
+    for (const name of ['locked.md', 'other.md']) {
+      writeFileSync(join(root, name), '[a](https://a.example)\n');
+    }
+    chmodSync(join(root, 'locked.md'), 0o444);
+    const result = run(root, '--write', 'locked.md', 'other.md');
+    chmodSync(join(root, 'locked.md'), 0o644);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /Cannot write locked\.md/);
+    assert.doesNotMatch(result.stderr, /\n\s+at /);
+    assert.doesNotMatch(result.stdout, /locked\.md/);
+    assert.match(readFileSync(join(root, 'other.md'), 'utf8'), /^\[a\]\[\]/);
+  },
+);
+
+test('a slow pipe gets the whole report', () => {
+  const root = tempDir();
+  const links = Array.from(
+    { length: 2000 },
+    (_, i) => `[l${i}](https://e.example/${i})`,
+  );
+  writeFileSync(join(root, 'big.md'), md(...links));
+  for (const args of [[], ['--json']]) {
+    const full = run(root, ...args, 'big.md');
+    assert.equal(full.status, 1);
+    const piped = spawnSync(
+      'sh',
+      [
+        '-c',
+        '"$0" "$@" | (sleep 1; cat)',
+        process.execPath,
+        SCRIPT,
+        ...args,
+        'big.md',
+      ],
+      { cwd: root, encoding: 'utf8', maxBuffer: 2 ** 26 },
+    );
+    assert.ok(full.stdout.length > 2 ** 16);
+    assert.equal(piped.stdout.length, full.stdout.length);
+  }
 });

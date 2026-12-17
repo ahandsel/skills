@@ -46,7 +46,7 @@ Exit codes:
 
 * `0` - nothing to convert, or `--write` or `--stdout` finished.
 * `1` - check mode found links to convert or definitions to move.
-* `2` - usage error or unreadable file.
+* `2` - usage error, or a file that cannot be read or written or that is not UTF-8.
 
 
 ## Workflow
@@ -59,17 +59,17 @@ Exit codes:
 2. **Check.**
    Run the script without `--write` on the target files, and read the report.
    Each line shows a link before and after conversion, or a definition that will move.
-   Warnings (⚠️) flag unused definitions, duplicate labels, references with no definition, definition lines that follow paragraph text and so render as text, link text that spans two lines, and a code fence that is never closed.
+   Warnings (⚠️) flag unused definitions, duplicate labels, references with no definition, definition lines that follow paragraph text and so render as text, link text that spans two lines, a title that a link loses or gains because another link has the same URL, a definition that cannot move safely, and a code fence or an HTML block that is never closed.
 3. **Convert.**
    Run the same command with `--write`.
 4. **Review the diff.**
    Run `git diff` on the changed files and confirm that only links and definition blocks changed.
-   Watch for links inside indented code blocks, which the script does not detect, and revert any that it converted.
 5. **Handle the warnings.**
    * Convert any link whose text spans two lines by hand, then rerun the check.
    * Ask the user before deleting an unused definition; the script keeps them.
-   * Close a code fence that is never closed, then rerun the script.
-     Until then, the script treats the rest of the file as code and places the end-of-file definitions above that fence.
+   * Move a definition that the script kept in place by hand only when the warning says why it stayed and the move is safe, for example after you remove a duplicate label with the user's agreement.
+   * Close a code fence or an HTML block that is never closed, then rerun the script.
+     Until then, the script treats the rest of the file as code or HTML, and places the end-of-file definitions above it.
 6. **Lint.**
    Run the repository's Markdown linter and formatter, such as `pnpm lint`, and fix what they report.
 7. **Recheck.**
@@ -94,7 +94,9 @@ In short:
 * A table of contents stays exactly as it is: no conversions inside it, and no definition block lands in it.
   A heading titled "Table of contents" or "Contents" starts one, and so does a heading with an `<!-- omit in toc -->` or `<!-- omit from toc -->` marker over a list of anchor links.
   It runs to the next heading of the same or higher level.
-* The script never touches front matter, fenced code (also inside blockquotes and list items), inline code, HTML comments, HTML tags, escaped brackets, or footnotes.
+* A definition stays where it is, with a warning, when a move could change the page: its label is defined more than once, it spans two lines, or it is all that separates two lists, quotes, or code blocks.
+* The script never touches front matter, code blocks (also inside blockquotes and list items), inline code, HTML blocks such as `<script setup>` and `<pre>`, HTML comments, HTML tags, escaped brackets, or footnotes.
+  A fence can start on a list item line, such as `1. ```bash`.
   A line that starts with a code span, such as ` ```js``` is inline `, does not open a fence.
 
 

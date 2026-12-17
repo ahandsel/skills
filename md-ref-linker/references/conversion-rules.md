@@ -40,6 +40,7 @@ The script is the source of truth; this file explains its choices so you can rev
 * Later links to the same URL reuse the first label, even in other sections.
 * An inline link whose URL already has a definition reuses that definition's label.
 * When a reused definition has a different title, the new title is dropped and the script warns.
+  A link without a title gains the title of the definition that it reuses, and the script warns about that too.
 
 
 ## Placement
@@ -51,7 +52,7 @@ The script is the source of truth; this file explains its choices so you can rev
   Use this for repositories that keep all definitions at the bottom, for example after a `<!-- Links -->` comment.
 * Definitions in a block are sorted by label, case-insensitively.
 * Blocks for different sections that land at the same place are merged into one sorted block.
-* A fenced code block that is never closed runs to the end of the file, so the script warns about it, and the block that would go at the end of the file goes just above that fence instead of inside it.
+* A fenced code block or an HTML block that is never closed runs to the end of the file, so the script warns about it, and the definition block that would go at the end of the file goes just above it instead of inside it.
 * A block is rewritten only when a definition is added to it or moved out of it, so an untouched block keeps its order.
 
 
@@ -79,6 +80,10 @@ The script is the source of truth; this file explains its choices so you can rev
 * An unused definition stays where it is, and the script reports it.
   Delete it by hand if it is truly obsolete.
 * A second definition with the same label is ignored by Markdown renderers; the script keeps it and warns.
+* A used definition outside its block stays where it is, with a warning, when a move could change the page:
+  * Its label is defined more than once, because the first definition wins, and a move could put it below the other one.
+  * Its URL or its title sits on a second line.
+  * It is all that separates two lists, two blockquotes, or two indented code blocks, which would join without it.
 * A `[label]: url` line directly under paragraph text, a list item, or a table row is not a definition, because a definition cannot interrupt a paragraph, so Markdown renders it as text.
   The script leaves that line unchanged, warns about it, and never places a new definition block inside that paragraph.
   A definition can follow a blank line, a heading, a fenced code block, a thematic break, an HTML comment block such as `<!-- Links -->`, or another definition.
@@ -88,10 +93,13 @@ The script is the source of truth; this file explains its choices so you can rev
 ## What the script never touches
 
 * YAML (`---`) and TOML (`+++`) front matter.
-* Fenced code blocks (backticks or tildes), including fences inside blockquotes and list items.
+* Fenced code blocks (backticks or tildes), including fences inside blockquotes and list items, and fences that start on a list item line, such as `1. ```bash`.
   A fence opens with at most 3 spaces of indent, or at most 3 past the content column of the list item that holds it, as in CommonMark.
   A backtick fence's info string cannot hold a backtick, so a line that starts with a code span, such as ` ```js``` is inline `, does not open a fence.
-  A fence inside a blockquote ends where the blockquote ends.
+  A fence inside a blockquote or a list item ends where that blockquote or item ends.
+* Indented code blocks (four or more spaces past the text around them, after a blank line).
+* HTML blocks, such as `<script setup>`, `<style>`, `<pre>`, `<textarea>`, and `<div>`, because Markdown shows their content as it is.
+  A `<details>` or `<div>` block ends at the next blank line, so Markdown after that line is converted.
 * Inline code spans.
 * HTML comments, including comments that span lines.
 * Inline HTML tags, such as `<a href="...">`.
@@ -103,10 +111,8 @@ The script is the source of truth; this file explains its choices so you can rev
 
 ## Known limitations
 
-* Indented code blocks (four spaces, no fence) are not detected, so a link inside one is converted.
-  Review the diff, or switch the block to a fenced code block first.
+* A line that is indented by four or more spaces directly under a table row is read as part of the table, so a link in it is converted.
 * Link text that wraps onto a second line is left unchanged and reported, so convert it by hand.
-* HTML blocks are scanned like normal text, apart from their tags.
 
 
 ## Dropped rule from the original prompt
