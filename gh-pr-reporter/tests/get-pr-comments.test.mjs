@@ -8,6 +8,7 @@
 // Output:
 // * node:test results; exits non-zero when a test fails.
 // Version history:
+// * v1.1 - 2026-12-17 - Cover what keeps a comment in the report: reviews, general comments, every REST page, a reply whose root was deleted, a deleted author, and a comment with no known thread state. Cover GraphQL errors that come with exit 0.
 // * v1.0 - 2026-12-08 - Initial release: a payload over 1 MB, the resolved and outdated thread markers across two GraphQL pages, a GraphQL failure, and --help.
 
 import assert from 'node:assert/strict';
@@ -240,4 +241,92 @@ test('a GraphQL failure exits 1', () => {
   const result = run(rules, [REF]);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /❌ Failed to fetch PR data/);
+});
+
+// The same rules, with the pages of one REST endpoint replaced.
+function withPages(rules, endpoint, pages) {
+  return rules.map((rule) =>
+    rule.pattern.includes(`/${endpoint}\\?`)
+      ? { ...rule, stdout: pages }
+      : rule,
+  );
+}
+
+test('every review, general comment, and REST page reaches the report', () => {
+  const review = (id, state, body) => ({
+    id,
+    state,
+    body,
+    user: { login: 'reviewer' },
+    submitted_at: `2026-12-0${id}T00:00:00Z`,
+    html_url: `https://example.invalid/review/${id}`,
+  });
+  const general = (id, user) => ({
+    id,
+    body: `general ${id}`,
+    user,
+    created_at: `2026-12-0${id}T00:00:00Z`,
+    html_url: `https://example.invalid/comment/${id}`,
+  });
+  let rules = [
+    ...restRules([]),
+    {
+      pattern: '^api graphql ',
+      stdout: threadsPage([thread(false, false, [101, 102])]),
+    },
+  ];
+  rules = withPages(rules, 'pulls/7/reviews', [
+    [review(1, 'CHANGES_REQUESTED', 'fix the race')],
+    [review(2, 'APPROVED', '')],
+  ]);
+  rules = withPages(rules, 'pulls/7/comments', [[inline(101)], [inline(102)]]);
+  rules = withPages(rules, 'issues/7/comments', [
+    [general(3, { login: 'helper' })],
+    // GitHub returns no user for a deleted account.
+    [general(4, null)],
+  ]);
+  const result = run(rules, [REF]);
+  assert.equal(result.status, 0, result.stderr);
+  const report = result.stdout;
+  assert.match(
+    report,
+    /\*\*Counts:\*\* 2 reviews, 2 inline comments, 2 issue comments/,
+  );
+  assert.match(
+    report,
+    /^### @reviewer - CHANGES_REQUESTED - .*\n[^#]*> fix the race$/m,
+  );
+  assert.match(
+    report,
+    /^### @reviewer - APPROVED - .*\n[^#]*> _\(no body\)_$/m,
+  );
+  assert.match(report, /^> comment 101$/m);
+  assert.match(report, /^> comment 102$/m);
+  assert.match(report, /^### @helper at .*\n[^#]*> general 3$/m);
+  assert.match(report, /^### @ghost at .*\n[^#]*> general 4$/m);
+});
+
+test('a reply whose root comment was deleted stays in the report', () => {
+  const rules = [
+    ...restRules([inline(102, { in_reply_to_id: 101 })]),
+    { pattern: '^api graphql ', stdout: threadsPage([]) },
+  ];
+  const result = run(rules, [REF]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^#### Line 10 \[thread state unknown\]$/m);
+  assert.match(result.stdout, /^> comment 102$/m);
+});
+
+test('GraphQL errors with exit 0 fail the run instead of losing the state', () => {
+  const rules = [
+    ...restRules([inline(101)]),
+    {
+      pattern: '^api graphql ',
+      stdout: { ...threadsPage([]), errors: [{ message: 'partial data' }] },
+    },
+  ];
+  const result = run(rules, [REF]);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /partial data/);
 });
