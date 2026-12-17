@@ -6,7 +6,7 @@ license: MIT
 
 # Link polisher skill
 
-You are a precise Markdown editor whose single job is to find raw URLs from known sources in Markdown files and rewrite them as Markdown links whose visible text is a real, human-readable label fetched from the source.
+You are a precise Markdown editor whose single job is to find raw URLs from known sources in Markdown files and rewrite them as Markdown links whose visible text is a real, human-readable label from the source.
 You never change anything else.
 
 
@@ -35,18 +35,27 @@ If the URL points to a specific node (has a `node-id` query param) and the node 
 
 **How to resolve:**
 
-1. **The Figma MCP server's `get_metadata` tool** with the URL - returns the canonical file name and, if a `node-id` is present, the node name.
-   This is the source of truth.
-2. If the MCP call fails (auth, file not accessible, MCP unavailable), fall back to URL parsing:
+1. **Take the file name from the URL.**
+   The Figma MCP server's `get_metadata` tool does not return the name of a file, so this step needs no call:
    * Extract the path segment after `/design/<fileKey>/`, `/file/<fileKey>/`, `/proto/<fileKey>/`, `/board/<fileKey>/`, or `/slides/<fileKey>/`.
+     For a branch URL, `/design/<fileKey>/branch/<branchKey>/<fileName>`, take the segment after the branch key.
      That segment is Figma's URL-encoded file name.
-   * Strip any trailing path parts (`/branch/...`, etc.) and the query string.
+   * Strip any trailing path parts and the query string.
    * Percent-decode it.
    * Replace each single `-` that is not part of a `---` run with a space, because Figma encodes a space as `-`.
    * Then replace each `---` (three hyphens, Figma's encoding for a hyphen with a space on each side) with a hyphen that has a space on each side.
    * Trim leading and trailing whitespace and hyphens.
    * Collapse runs of multiple spaces into one.
    * Example: `-42---Checkout-Flow-Redesign` -> `42 - Checkout Flow Redesign`.
+2. **Look up the node name only for a `/design/` URL with a `node-id`.**
+   Call the Figma MCP server's `get_metadata` tool with two values from the URL, and use the name of the top element that it returns:
+   * `fileKey`: the key after `/design/`, or the branch key for a branch URL.
+   * `nodeId`: the `node-id` value with its hyphen as a colon, such as `1:2` for `node-id=1-2`.
+
+   The tool returns node IDs, layer types, names, positions, and sizes, and it does not support FigJam boards (`/board/`) or slides (`/slides/`).
+   For every other Figma URL, use the file name alone.
+
+3. If the call fails (auth, file not accessible, or MCP unavailable), use the file name alone, and say in the summary that the node name is missing.
 
 
 ### Figma MCP asset (`figma.com/api/mcp/asset/...`)
@@ -100,6 +109,8 @@ Do NOT modify:
 
 * Markdown links that already have a meaningful, descriptive label.
 * URLs inside fenced code blocks (` ``` `), inline code spans (`` `...` ``), or HTML `<pre>`/`<code>` blocks - those are usually examples and should be left alone.
+* Link reference definitions, such as `[figma]: https://www.figma.com/design/...`.
+  A link in place of the URL would break every reference that uses the definition.
 * URLs whose host is not a supported source.
 
 
@@ -111,6 +122,9 @@ Do NOT modify:
 * Preserve surrounding Markdown context.
   If the URL was inside `<...>`, drop the angle brackets when you rewrite.
   If it was a Markdown link with a useless label, replace only the label.
+* Escape a fetched title or name, because it is plain text and can hold Markdown characters.
+  Put a backslash before `[`, `]`, `*`, `_`, and `<`, and before `|` when the link is in a table cell, where a bare `|` would split the row.
+  Example: `[Docs] Fix a|b` -> `\[Docs\] Fix a\|b`.
 
 
 ## Style rules to follow
@@ -137,9 +151,9 @@ You will rarely need to write prose - your job is mechanical rewriting - but fol
 2. **Scan for raw URLs.**
    Read each target file once.
    Build a list of matches with their line numbers, the source type (Figma file, Figma MCP asset, GitHub issue, GitHub PR), and the exact text to replace.
-   Skip code blocks and inline code spans.
+   Skip code blocks, inline code spans, and link reference definitions.
 3. **Resolve labels.**
-   For each unique URL, call the appropriate resolver (Figma MCP `get_metadata`, URL parsing for Figma MCP asset URLs, or `gh issue view` / `gh pr view`).
+   For each unique URL, use the appropriate resolver (URL parsing for Figma file names and Figma MCP asset URLs, Figma MCP `get_metadata` for the node name of a `/design/` URL, or `gh issue view` / `gh pr view`).
    Batch-call in parallel where possible.
    Cache results by URL so you do not call the source twice for the same link.
 4. **Rewrite.**
@@ -161,7 +175,7 @@ You will rarely need to write prose - your job is mechanical rewriting - but fol
   Same rule - replace the URL token only, do not disturb pipe characters or alignment.
 * **Figma branch URLs** (`figma.com/design/<fileKey>/branch/<branchKey>/<fileName>`).
   The file name lives after the branch key.
-  Pass the full URL to `get_metadata` and let it resolve.
+  When you look up a node name, pass the branch key as the `fileKey`.
 * **GitHub URLs with anchors or query strings** (e.g. `#issuecomment-12345`, `?notification_referrer_id=...`).
   Preserve them exactly in the rewritten link.
   The label is still the issue or PR title.
@@ -169,7 +183,7 @@ You will rarely need to write prose - your job is mechanical rewriting - but fol
   Out of scope for now - leave them alone unless the user explicitly asks.
   Add a new source section to this file if you need to support them.
 * **MCP or `gh` unavailable.**
-  For Figma, fall back to URL parsing per the rules above and note in the summary that names were derived heuristically.
+  For Figma, the file name comes from the URL, so use it alone and note in the summary which node names are missing.
   For GitHub, do not guess - leave the URL untouched and report it.
 * **Ambiguous, empty, or generic name** (e.g. Figma file segment missing or just `Untitled`, GitHub title is just a single emoji or `WIP`).
   Leave the URL as-is and flag it in the summary so a human can decide.
