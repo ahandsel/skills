@@ -9,6 +9,7 @@ license: MIT
 Verify that every VitePress include directive is formatted and resolved correctly.
 
 The checker scans the VitePress source root, which defaults to `contents/`.
+It skips folders named `node_modules` and `dist`, because VitePress never reads pages from them.
 If the site uses another source folder, such as `docs/` or the `srcDir` set in `.vitepress/config.*`, pass it with `--src-dir`.
 
 
@@ -32,9 +33,11 @@ For each include directive, wherever it appears in a line:
    * A path that starts with `@` or `@/` resolves against the source root (`--src-dir`).
    * Every other path resolves against the folder of the source Markdown file.
      That includes a path that starts with `/`, because VitePress joins it to the file's folder too.
+   * VitePress joins paths as text, so `..` removes the name before it, even when that name is a symbolic link.
 5. Ignore a `#region` suffix and a `{start,end}` line-range suffix when checking file existence.
 
-VitePress finds a directive anywhere in the raw source, so the checker does too, including a directive after other text or inside a list item.
+VitePress finds a directive anywhere in the raw source, so the checker does too, including a directive after other text, inside a list item, or spread over several lines.
+A directive on several lines gets an `INCLUDE_MALFORMED` error, because it is hard to search for, and its target is still checked.
 A directive is a comment that starts with `<!--`, optional whitespace, and `@include:`, as in VitePress.
 An ordinary comment that mentions `@include:` later, such as `<!-- Use @include: to share a part. -->`, is not a directive, and the checker ignores it.
 
