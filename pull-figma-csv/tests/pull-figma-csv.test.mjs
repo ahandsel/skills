@@ -6,6 +6,7 @@
 // Output:
 // * Standard node:test runner output; exit code 0 when all tests pass, 1 otherwise.
 // Version history:
+// * v1.8 - 2026-12-17 - Cover the errors and warnings of refresh-csv.mjs through a pipe.
 // * v1.7 - 2026-12-17 - Cover --url resolving a CSV that spans two files, --force over unpushed edits, the old and new text of updated rows, a TODO row whose URL names another layer, the --url, source file, and payload count checks, unknown-status rows, a dry run beside a source file, a layer in both payloads, and output through a pipe.
 // * v1.6 - 2026-12-08 - Cover the refusal of a CSV that spans two Figma files, --url moving every row and the source file to a new file, CRLF record terminators, and a zero-update refresh that leaves the bytes unchanged.
 // * v1.5 - 2026-12-08 - Split the refresh fixture into the by-ID fetch (CSV IDs only) and the root scan (--scan), and cover the source file, branch-URL file keys, the UTF-8 BOM header, and CRLF cells, and fix the documented run command.
@@ -1124,4 +1125,47 @@ test('output: a slow pipe gets every finding of check-csv and every row that --f
   assert.ok(dropped.length > 65536);
   assert.match(dropped, /key_1499: Edited text 1499\n/);
   assert.match(dropped, /Nothing was written/);
+});
+
+test('output: a slow pipe gets every error and warning of refresh-csv before an error exit', () => {
+  const dir = tempDir();
+  const count = 2000;
+  const write = (name, row) => {
+    const path = join(dir, name);
+    writeFileSync(
+      path,
+      [
+        'Key,English,Status,Figma ID,Figma URL',
+        ...Array.from({ length: count }, (_, i) => row(i)),
+        '',
+      ].join('\n'),
+    );
+    return path;
+  };
+  const bad = write(
+    'bad.csv',
+    (i) => `key_${i},Text,TODO:,bad ${i},${PREFIX}?node-id=1-${i}`,
+  );
+  // A Pulled row whose URL names another layer is only a warning.
+  const warned = write(
+    'warned.csv',
+    (i) => `key_${i},Text,Pulled,1:${i},${PREFIX}?node-id=2-${i}`,
+  );
+  const missing = join(dir, 'missing.json');
+  for (const [csv, code, marker, last] of [
+    [bad, 1, /^❌ .*bad\.csv:\d+:/gm, /failed validation/],
+    [warned, 2, /^⚠️ .*warned\.csv:\d+:/gm, /Cannot read .*missing\.json/],
+  ]) {
+    const args = [join(scriptsDir, 'refresh-csv.mjs'), csv, '--rows', missing];
+    const direct = spawnSync(process.execPath, args, { encoding: 'utf8' });
+    assert.equal(direct.status, code);
+    const text = spawnSync(
+      '/bin/sh',
+      ['-c', '"$@" 2>&1 | (sleep 0.5; cat)', 'sh', process.execPath, ...args],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+    ).stdout;
+    assert.ok(text.length > 65536);
+    assert.equal(text.match(marker).length, count);
+    assert.match(text.trimEnd().split('\n').at(-1), last);
+  }
 });

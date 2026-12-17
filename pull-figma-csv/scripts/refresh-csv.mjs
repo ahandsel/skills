@@ -16,6 +16,7 @@
 // * Optional --report JSON: { csv, dryRun, changed, urlPrefix, scanned, source, updated, statusReset, urlOnly, urlRewritten, upToDate, todoConflicts, todoInSync, removedSkipMarkers, removedHidden, unresolved, unfetched, variableBound, newCandidates, imported, skippedNew }.
 // * Summary on stdout listing the updated rows with their old and new text, and conflicts and new-layer candidates for the user to decide on. Exit codes: 0 success, 1 CSV or payload validation failure (including rows that already name more than one Figma file, without --url), 2 invalid arguments or unreadable file.
 // Version history:
+// * v1.6 - 2026-12-17 - Print every validation error and warning through a pipe before an error exit, instead of only the first 64 KB on macOS.
 // * v1.5 - 2026-12-17 - Print the old and new text of every updated row; let --url resolve a CSV whose rows name more than one Figma file, and stop suggesting build-csv.mjs --force for it; refuse a --url that is not a full Figma file URL; warn when the source file names another file than the rows (--url moves it too) and when a payload holds fewer or more rows than its own count.
 // * v1.4 - 2026-12-08 - Refuse a CSV whose rows already name more than one Figma file; with a new --url prefix, move every row's URL (TODO and kept rows included) and the source file to it; keep the file's record terminator, and leave the file unwritten when no row changes.
 // * v1.3 - 2026-12-08 - Add --scan for the root-scan payload, the only source of new text layers, and warn when it is missing; report the root node from the source file.
@@ -30,6 +31,7 @@ import {
   buildNodeUrl,
   countMismatch,
   encodeCsvRow,
+  exitAfterOutput,
   extractFileKey,
   isFigmaFileUrl,
   lineEndingOf,
@@ -102,9 +104,10 @@ Exit codes:
      than one Figma file without --url.
   2  Invalid arguments or unreadable file.`;
 
-function fail(message, code) {
+// Always await it: the script goes on until the message is written.
+async function fail(message, code) {
   console.error(`❌ ${message}`);
-  process.exit(code);
+  await exitAfterOutput(code);
 }
 
 let opts;
@@ -142,7 +145,7 @@ if (!opts.rows) {
   process.exit(2);
 }
 if (opts.url !== undefined && !isFigmaFileUrl(opts.url)) {
-  fail(
+  await fail(
     `--url must be a full Figma file URL, such as https://www.figma.com/design/<fileKey>/<fileName>: ${opts.url}`,
     2,
   );
@@ -154,14 +157,17 @@ let csvContent;
 try {
   csvContent = readFileSync(csvPath, 'utf8');
 } catch (e) {
-  fail(`Cannot read ${csvPath}: ${e.message}`, 2);
+  await fail(`Cannot read ${csvPath}: ${e.message}`, 2);
 }
 const csv = parseSyncCsv(csvContent);
 if (csv.errors.length > 0) {
   for (const err of csv.errors) {
     console.error(`❌ ${csvPath}:${err.line}: ${err.message}`);
   }
-  fail(`${csvPath} failed validation - fix the file before refreshing.`, 1);
+  await fail(
+    `${csvPath} failed validation - fix the file before refreshing.`,
+    1,
+  );
 }
 for (const w of csv.warnings) {
   console.error(`⚠️ ${csvPath}:${w.line}: ${w.message}`);
@@ -188,7 +194,7 @@ if (rowsByFileKey.size > 1) {
     .join('; ');
   const problem = `${csvPath}: the rows name ${rowsByFileKey.size} Figma files: ${listing}.`;
   if (!opts.url) {
-    fail(
+    await fail(
       `${problem} Ask the user which file the CSV belongs to, fetch the rows from that file, and re-run with --url <that file's URL>, which moves every row to it.`,
       1,
     );
@@ -200,16 +206,16 @@ if (rowsByFileKey.size > 1) {
 
 // Payload rows: the root scan first, then the by-ID fetch, so the by-ID
 // entry (authoritative for CSV IDs, with missing markers) wins on overlap.
-function payloadRows(path) {
+async function payloadRows(path) {
   let payload;
   try {
     payload = JSON.parse(readFileSync(path, 'utf8'));
   } catch (e) {
-    fail(`Cannot read ${path} as JSON: ${e.message}`, 2);
+    await fail(`Cannot read ${path} as JSON: ${e.message}`, 2);
   }
   const list = Array.isArray(payload) ? payload : payload?.rows;
   if (!Array.isArray(list)) {
-    fail(
+    await fail(
       `Invalid pull payload in ${path}: rows JSON must be an array of rows or an object with a "rows" array (the use_figma payload)`,
       1,
     );
@@ -223,14 +229,14 @@ function payloadRows(path) {
   return list;
 }
 const combined = [
-  ...(opts.scan ? payloadRows(opts.scan) : []),
-  ...payloadRows(opts.rows),
+  ...(opts.scan ? await payloadRows(opts.scan) : []),
+  ...(await payloadRows(opts.rows)),
 ];
 let normalized;
 try {
   normalized = normalizeRows(combined);
 } catch (e) {
-  fail(
+  await fail(
     `Invalid pull payload in ${opts.scan ? `${opts.scan} or ` : ''}${opts.rows}: ${e.message}`,
     1,
   );
@@ -261,7 +267,7 @@ const moveAllUrls =
 if (!urlPrefix) {
   urlPrefix = rowPrefixes.values().next().value ?? null;
   if (!urlPrefix) {
-    fail(
+    await fail(
       'No Figma URL cell to derive the deep-link prefix from - pass --url with the Figma file URL.',
       1,
     );
@@ -450,12 +456,12 @@ if (opts.import === 'none') {
       rows.some((r) => r.id === token),
     );
     if (filtered) {
-      fail(
+      await fail(
         `--import ${token} was skipped by the pull rules (${filtered[0]}) and cannot be imported.`,
         2,
       );
     }
-    fail(
+    await fail(
       `--import ${token} is not a new-layer candidate (it is already in the CSV, missing, or not in the payload).`,
       2,
     );
@@ -533,7 +539,7 @@ if (moveSource) {
       fileKey: extractFileKey(urlPrefix),
     };
   } catch (e) {
-    fail(`Cannot read ${sourcePath}: ${e.message}`, 2);
+    await fail(`Cannot read ${sourcePath}: ${e.message}`, 2);
   }
 }
 
@@ -541,14 +547,14 @@ if (!dryRun && changed) {
   try {
     writeFileSync(csvPath, outContent);
   } catch (e) {
-    fail(`Cannot write ${csvPath}: ${e.message}`, 2);
+    await fail(`Cannot write ${csvPath}: ${e.message}`, 2);
   }
 }
 if (!dryRun && sourceMoved) {
   try {
     writeFileSync(sourcePath, `${JSON.stringify(sourceMoved, null, 2)}\n`);
   } catch (e) {
-    fail(`Cannot write ${sourcePath}: ${e.message}`, 2);
+    await fail(`Cannot write ${sourcePath}: ${e.message}`, 2);
   }
 }
 
@@ -583,7 +589,7 @@ if (opts.report) {
   try {
     writeFileSync(opts.report, `${JSON.stringify(report, null, 2)}\n`);
   } catch (e) {
-    fail(`Cannot write ${opts.report}: ${e.message}`, 2);
+    await fail(`Cannot write ${opts.report}: ${e.message}`, 2);
   }
 }
 
