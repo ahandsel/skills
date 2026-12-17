@@ -11,10 +11,11 @@
 // * Skips rows whose key is a Figma skip marker (`{skip}` or `{userInput}`), and Markdown tables
 //   under a heading that starts with "Skipped", such as the `## Skipped (hidden)` and
 //   `## Skipped (placeholder)` tables from extract-copy-from-figma; it lists those tables only.
-// * Checks: empty copy or key, duplicate keys, keys that fail the key pattern, curly quotes,
-//   en and em dashes, the right arrow character, contractions from a fixed list, double
-//   spaces, leading or trailing spaces (CSV only), Title Case in short copy (warning), and
-//   empty or path-only context (warning).
+// * Checks: empty copy or key, duplicate keys in a table, one key with different copy in two
+//   tables of the file, a row whose cell count differs from the header, keys that fail the key
+//   pattern, curly quotes, en and em dashes, the right arrow character, contractions from a
+//   fixed list, double spaces, leading or trailing spaces (CSV only), Title Case in short copy
+//   (warning), and empty or path-only context (warning).
 // * Read-only: the script never edits the file.
 //
 // Usage:
@@ -33,6 +34,9 @@
 //   no copy table found outside the Skipped sections.
 //
 // Version history:
+// * v1.3 - 2026-12-17 - Report one key with different copy in two tables; read files with CR line
+//   endings; find more contractions, such as "should've" and "he'll"; let a large report drain
+//   before the process ends.
 // * v1.2 - 2026-12-08 - Skip Markdown tables under a heading that starts with "Skipped" and list
 //   them in the report and the JSON output; exit 2 when every copy table is a Skipped table.
 // * v1.1 - 2026-12-08 - Exit 2 with a ❌ message instead of a stack trace for an unreadable file or
@@ -60,14 +64,22 @@ const CONTRACTIONS = [
   "ain't",
   "aren't",
   "can't",
+  "could've",
   "couldn't",
+  "daren't",
   "didn't",
   "doesn't",
   "don't",
   "hadn't",
   "hasn't",
   "haven't",
+  "he'd",
+  "he'll",
+  "he's",
   "here's",
+  "how'd",
+  "how'll",
+  "how're",
   "how's",
   "i'd",
   "i'll",
@@ -78,14 +90,23 @@ const CONTRACTIONS = [
   "it'll",
   "it's",
   "let's",
+  "might've",
   "mightn't",
+  "must've",
   "mustn't",
   "needn't",
+  "oughtn't",
   "shan't",
+  "she'd",
+  "she'll",
   "she's",
-  "he's",
+  "should've",
   "shouldn't",
+  "that'd",
+  "that'll",
   "that's",
+  "there'd",
+  "there'll",
   "there's",
   "they'd",
   "they'll",
@@ -97,10 +118,21 @@ const CONTRACTIONS = [
   "we're",
   "we've",
   "weren't",
+  "what'll",
+  "what're",
   "what's",
+  "what've",
+  "when's",
+  "where'd",
   "where's",
+  "who'd",
+  "who'll",
+  "who're",
   "who's",
+  "who've",
+  "why's",
   "won't",
+  "would've",
   "wouldn't",
   "you'd",
   "you'll",
@@ -236,6 +268,7 @@ function detectFormat(file, override) {
 }
 
 // RFC 4180 parser that records the line number where each record starts.
+// It expects \n line endings, which readInput makes.
 function parseCsv(text) {
   const records = [];
   let fields = [];
@@ -276,8 +309,6 @@ function parseCsv(text) {
     } else if (ch === ',') {
       fields.push(field);
       field = '';
-    } else if (ch === '\r') {
-      // Ignore; the following \n ends the record.
     } else if (ch === '\n') {
       pushRecord();
       line += 1;
@@ -325,7 +356,7 @@ function decodeMarkdownCell(cell) {
 }
 
 function parseMarkdownTables(text) {
-  const lines = text.split(/\r?\n/);
+  const lines = text.split('\n');
   const tables = [];
   let fence = null;
   let heading = null;
@@ -606,17 +637,50 @@ function checkTable(table, opts) {
     },
     rows: table.rows.length,
     findings,
+    keys,
   };
 }
 
-// Read the input file, mapping every file-system error to a ConfigError (exit 2).
+// Report a key that has different copy in two tables of the file, such as two Figma frames.
+// The same copy in two tables is fine, because a file can repeat its keys in a second section.
+function addCrossTableFindings(tables) {
+  const uses = new Map();
+  for (const table of tables) {
+    for (const [key, rows] of table.keys) {
+      if (!uses.has(key)) uses.set(key, []);
+      uses.get(key).push(...rows.map((row) => ({ ...row, table })));
+    }
+  }
+  for (const [key, rows] of uses) {
+    if (new Set(rows.map((row) => row.table)).size < 2) continue;
+    if (new Set(rows.map((row) => row.copy)).size < 2) continue;
+    const lines = rows.map((row) => row.line).join(', ');
+    for (const { line, table } of rows) {
+      table.findings.push({
+        line,
+        key,
+        severity: 'error',
+        check: 'duplicate-key',
+        message: `key: used in more than one table (lines ${lines}) with different copy; each key needs one string`,
+      });
+    }
+  }
+  for (const table of tables) {
+    table.findings.sort((a, b) => a.line - b.line);
+    // The keys are only for this check, not for the report.
+    delete table.keys;
+  }
+}
+
+// Read the input file with every line ending as \n, mapping every file-system error to a ConfigError (exit 2).
+// Some spreadsheet apps save a CSV with CR only, which would otherwise read as one long line.
 function readInput(file) {
   if (!existsSync(file)) throw new ConfigError(`file not found: ${file}`);
   try {
     if (!statSync(file).isFile()) {
       throw new ConfigError(`not a file: ${file}; pass a CSV or Markdown file`);
     }
-    return readFileSync(file, 'utf8');
+    return readFileSync(file, 'utf8').replace(/\r\n?/g, '\n');
   } catch (error) {
     if (error instanceof ConfigError) throw error;
     throw new ConfigError(`cannot read ${file}: ${error.message}`);
@@ -673,6 +737,7 @@ function run(args) {
       `no copy table in ${args.file}: a table needs a copy column (English or en) and a key column (Key or key_name)`,
     );
   }
+  addCrossTableFindings(tables);
   for (const table of tables) {
     if (args.errorsOnly)
       table.findings = table.findings.filter((f) => f.severity === 'error');
@@ -715,7 +780,9 @@ try {
   const result = run(args);
   if (args.json) console.log(JSON.stringify(result, null, 2));
   else printReport(result);
-  process.exit(result.summary.errors + result.summary.warnings === 0 ? 0 : 1);
+  // Set the code instead of calling process.exit(), which cuts off a large report in a pipe.
+  process.exitCode =
+    result.summary.errors + result.summary.warnings === 0 ? 0 : 1;
 } catch (error) {
   if (error instanceof ConfigError) {
     console.error(`❌ ${error.message}`);
