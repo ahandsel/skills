@@ -1,8 +1,17 @@
 // General notes:
 // Real git fixtures verify commit scope, including staged removals and unrelated staged work.
+// They also cover what a run must refuse before it changes anything: partly staged files, conflicts, an operation in progress, and an unknown push state.
+// The reword fixtures check that the old body is shown and that the trailers survive.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+} from 'node:fs';
 import { after, test } from 'node:test';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -919,4 +928,592 @@ test('commit-utils.mjs run directly with --help prints its usage and imports not
     /^Usage: import \{ \.\.\. \} from '\.\/lib\/commit-utils\.mjs';/m,
   );
   assert.match(result.stdout, /apply-commit\.mjs/);
+});
+
+function runScript(root, script, ...args) {
+  return spawnSync(process.execPath, [join(SCRIPTS_DIR, script), ...args], {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+}
+
+function gather(root, ...args) {
+  const result = runScript(root, 'gather-commit-context.mjs', ...args);
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+// Commit the given files through apply-commit.mjs --files, --all, or apply-commit-plan.mjs.
+function commitFiles(root, mode, files) {
+  const drafts = makeFixtureDir({
+    'message.md': message('📝 Update the files'),
+    'plan.json': JSON.stringify({
+      commits: [{ title: '📝 Update the files', body: '- Update', files }],
+    }),
+  });
+  if (mode === 'plan') {
+    return runScript(
+      root,
+      'apply-commit-plan.mjs',
+      '--partial',
+      join(drafts, 'plan.json'),
+    );
+  }
+  return runScript(
+    root,
+    'apply-commit.mjs',
+    '--message-file',
+    join(drafts, 'message.md'),
+    ...(mode === 'files' ? ['--files', ...files] : [`--${mode}`]),
+  );
+}
+
+// A command that is expected to stop on a conflict.
+function conflict(root, ...args) {
+  const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
+  assert.notEqual(result.status, 0, `git ${args.join(' ')} did not conflict`);
+}
+
+// A repository whose main and feature branches change the same line.
+function conflictingRepo() {
+  const root = makeFixtureRepo({ 'page.md': 'base\n' });
+  git(root, 'config', 'core.hooksPath', '/dev/null');
+  git(root, 'switch', '-q', '-c', 'feature');
+  writeFiles(root, { 'page.md': 'feature\n' });
+  commit(root, 'feature');
+  git(root, 'switch', '-q', 'main');
+  writeFiles(root, { 'page.md': 'main\n' });
+  commit(root, 'main');
+  return root;
+}
+
+const OLD_BODY =
+  'The cache was read before it was filled.\n\nFixes #812\n\nSigned-off-by: A Person <a@example.invalid>\nRefs: TASK-7';
+const OLD_TRAILERS = [
+  'Signed-off-by: A Person <a@example.invalid>',
+  'Refs: TASK-7',
+];
+
+test('gather shows the body and the trailers of a commit to reword', () => {
+  const root = makeFixtureRepo({ 'base.md': 'base\n' });
+  git(root, 'config', 'core.hooksPath', '/dev/null');
+  writeFiles(root, { 'one.md': 'one\n' });
+  commit(root, `fix cache\n\n${OLD_BODY}`);
+  for (const found of [
+    gather(root, '--head').unpushed.commits.at(-1),
+    gather(root, '--commit', 'HEAD').commit,
+  ]) {
+    assert.equal(found.subject, 'fix cache');
+    assert.equal(found.body, OLD_BODY);
+    assert.deepEqual(found.trailers, OLD_TRAILERS);
+  }
+  for (const mode of [['--head'], ['--commit', 'HEAD']]) {
+    const { stdout } = runScript(
+      root,
+      'gather-commit-context.mjs',
+      ...mode,
+      '--format',
+      'markdown',
+    );
+    assert.match(stdout, /^> The cache was read before it was filled\.$/m);
+    assert.match(stdout, /^> Fixes #812$/m);
+  }
+});
+
+for (const mode of ['--reword-head', '--reword', '--reword-unpushed']) {
+  const setup = () => {
+    const root = makeFixtureRepo({ 'base.md': 'base\n' });
+    git(root, 'config', 'core.hooksPath', '/dev/null');
+    writeFiles(root, { 'one.md': 'one\n' });
+    commit(root, `fix cache\n\n${OLD_BODY}`);
+    if (mode !== '--reword-head') {
+      writeFiles(root, { 'two.md': 'two\n' });
+      commit(root, 'later');
+    }
+    const target = mode === '--reword-head' ? 'HEAD' : 'HEAD~1';
+    const apply = (text) => {
+      const name = `${shortHash(root, target)}.md`;
+      const drafts = makeFixtureDir({ [name]: text });
+      const args = {
+        '--reword-head': ['--message-file', join(drafts, name)],
+        '--reword': [target, '--message-file', join(drafts, name)],
+        '--reword-unpushed': ['--messages-dir', drafts],
+      }[mode];
+      const result = runScript(root, 'apply-commit.mjs', mode, ...args);
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      return result;
+    };
+    const written = () => git(root, 'log', '-1', '--format=%B', target).trim();
+    return { apply, written };
+  };
+
+  test(`${mode} keeps the trailers of the old message`, () => {
+    const { apply, written } = setup();
+    const result = apply(message('🐛 Fill the cache first'));
+    assert.match(result.stdout, /Keeping the trailers of .*Refs: TASK-7/);
+    assert.equal(
+      written(),
+      `🐛 Fill the cache first\n\n- Reword it\n\n${OLD_TRAILERS.join('\n')}`,
+    );
+  });
+
+  test(`${mode} uses the trailers that the message file lists, and names the dropped ones`, () => {
+    const { apply, written } = setup();
+    const result = apply(
+      `${message('🐛 Fill the cache first')}\nTrailers:\n${OLD_TRAILERS[0]}\n`,
+    );
+    assert.match(result.stdout, /⚠️ .*drops these trailers .*: Refs: TASK-7/);
+    assert.equal(
+      written(),
+      `🐛 Fill the cache first\n\n- Reword it\n\n${OLD_TRAILERS[0]}`,
+    );
+  });
+}
+
+test('validate accepts trailers, and no other text in their section', () => {
+  const check = (trailers) => {
+    const drafts = makeFixtureDir({
+      'message.md': `${message('📝 Update the page')}\nTrailers:\n\n${trailers}\n`,
+    });
+    return runScript(
+      drafts,
+      'validate-commit-message.mjs',
+      '--file',
+      join(drafts, 'message.md'),
+    );
+  };
+  const valid = check(OLD_TRAILERS.join('\n'));
+  assert.equal(valid.status, 0, valid.stderr);
+  for (const line of [
+    'A sentence without a token',
+    'Two words: value',
+    'Fixes #812',
+    '- A bullet',
+    'Empty-value:',
+    '  Indented: value',
+  ]) {
+    const result = check(`${OLD_TRAILERS[0]}\n${line}`);
+    assert.equal(result.status, 1, line);
+    assert.ok(result.stderr.includes(`Trailer line "${line}"`), result.stderr);
+  }
+});
+
+const COMMIT_MODES = ['files', 'all', 'plan'];
+
+for (const mode of COMMIT_MODES) {
+  test(`${mode}: a partly staged file is refused, and nothing changes`, () => {
+    const root = makeFixtureRepo({ 'page.md': 'base\n' });
+    git(root, 'config', 'core.hooksPath', '/dev/null');
+    writeFiles(root, { 'page.md': 'base\nstaged\n' });
+    git(root, 'add', 'page.md');
+    writeFiles(root, { 'page.md': 'base\nstaged\nDEBUG\n' });
+    const before = git(root, 'rev-parse', 'HEAD');
+    const result = commitFiles(root, mode, ['page.md']);
+    assert.equal(result.status, 1, result.stderr + result.stdout);
+    assert.match(result.stderr, /part of .*page\.md/);
+    assert.match(result.stderr, /--staged/);
+    assert.equal(git(root, 'rev-parse', 'HEAD'), before);
+    assert.equal(git(root, 'show', ':page.md'), 'base\nstaged\n');
+    assert.equal(git(root, 'status', '--porcelain'), 'MM page.md\n');
+  });
+
+  test(`${mode}: a file that git rm --cached removed is refused while it is still on disk`, () => {
+    const root = makeFixtureRepo({ 'local.conf': 'private\n' });
+    git(root, 'config', 'core.hooksPath', '/dev/null');
+    git(root, 'rm', '-q', '--cached', 'local.conf');
+    const before = git(root, 'status', '--porcelain');
+    const result = commitFiles(root, mode, ['local.conf']);
+    assert.equal(result.status, 1, result.stderr + result.stdout);
+    assert.match(result.stderr, /local\.conf/);
+    assert.equal(git(root, 'status', '--porcelain'), before);
+    assert.equal(git(root, 'rev-list', '--count', 'HEAD').trim(), '1');
+  });
+
+  test(`${mode}: a merge conflict is refused, and stays unresolved`, () => {
+    const root = conflictingRepo();
+    conflict(root, 'merge', 'feature');
+    const unmerged = git(root, 'ls-files', '-u');
+    assert.notEqual(unmerged, '');
+    const result = commitFiles(root, mode, ['page.md']);
+    assert.equal(result.status, mode === 'plan' ? 2 : 1, result.stderr);
+    assert.match(result.stderr, /in progress \(MERGE_HEAD\)/);
+    assert.equal(git(root, 'ls-files', '-u'), unmerged);
+  });
+
+  test(`${mode}: a conflict from git stash pop is refused, and stays unresolved`, () => {
+    const root = makeFixtureRepo({ 'page.md': 'base\n' });
+    git(root, 'config', 'core.hooksPath', '/dev/null');
+    writeFiles(root, { 'page.md': 'stashed\n' });
+    git(root, 'stash', 'push', '-q');
+    writeFiles(root, { 'page.md': 'committed\n' });
+    commit(root, 'other');
+    conflict(root, 'stash', 'pop');
+    const unmerged = git(root, 'ls-files', '-u');
+    assert.notEqual(unmerged, '');
+    const before = git(root, 'rev-parse', 'HEAD');
+    const result = commitFiles(root, mode, ['page.md']);
+    assert.equal(result.status, mode === 'plan' ? 2 : 1, result.stderr);
+    assert.match(result.stderr, /unresolved conflicts: page\.md/);
+    assert.equal(git(root, 'ls-files', '-u'), unmerged);
+    assert.equal(git(root, 'rev-parse', 'HEAD'), before);
+  });
+}
+
+test('a revert in progress is refused even after its conflict is resolved', () => {
+  const root = makeFixtureRepo({ 'page.md': 'base\n' });
+  git(root, 'config', 'core.hooksPath', '/dev/null');
+  writeFiles(root, { 'page.md': 'second\n' });
+  commit(root, 'second');
+  writeFiles(root, { 'page.md': 'third\n' });
+  commit(root, 'third');
+  conflict(root, 'revert', '--no-edit', 'HEAD~1');
+  writeFiles(root, { 'page.md': 'resolved\n' });
+  git(root, 'add', 'page.md');
+  for (const mode of COMMIT_MODES) {
+    const result = commitFiles(root, mode, ['page.md']);
+    assert.equal(result.status, mode === 'plan' ? 2 : 1, result.stderr);
+    assert.match(result.stderr, /REVERT_HEAD/);
+  }
+  assert.equal(git(root, 'rev-list', '--count', 'HEAD').trim(), '3');
+});
+
+test('--staged commits exactly what is staged', () => {
+  const root = makeFixtureRepo({
+    'page.md': 'base\n',
+    'local.conf': 'private\n',
+  });
+  git(root, 'config', 'core.hooksPath', '/dev/null');
+  writeFiles(root, { 'page.md': 'base\nstaged\n', '.gitignore': '*.conf\n' });
+  git(root, 'add', 'page.md', '.gitignore');
+  git(root, 'rm', '-q', '--cached', 'local.conf');
+  writeFiles(root, { 'page.md': 'base\nstaged\nDEBUG\n' });
+  const result = commitFiles(root, 'staged');
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(git(root, 'show', 'HEAD:page.md'), 'base\nstaged\n');
+  assert.equal(git(root, 'ls-tree', '--name-only', 'HEAD', 'local.conf'), '');
+  assert.ok(existsSync(join(root, 'local.conf')));
+  assert.equal(git(root, 'status', '--porcelain'), ' M page.md\n');
+
+  const drafts = makeFixtureDir({ 'message.md': message('📝 Update') });
+  for (const extra of [['--files', 'page.md'], ['--all'], ['--reword-head']]) {
+    const both = runScript(
+      root,
+      'apply-commit.mjs',
+      '--message-file',
+      join(drafts, 'message.md'),
+      '--staged',
+      ...extra,
+    );
+    assert.equal(both.status, 2, both.stderr + both.stdout);
+  }
+});
+
+test('gather lists the files of which only a part is staged', () => {
+  const root = makeFixtureRepo({
+    'both.md': 'base\n',
+    'deleted.md': 'base\n',
+    'staged.md': 'base\n',
+    'unstaged.md': 'base\n',
+    'untracked-again.md': 'base\n',
+  });
+  git(root, 'config', 'core.hooksPath', '/dev/null');
+  writeFiles(root, { 'both.md': 'staged\n', 'staged.md': 'staged\n' });
+  git(root, 'add', 'both.md', 'staged.md');
+  git(root, 'rm', '-q', 'deleted.md');
+  git(root, 'rm', '-q', '--cached', 'untracked-again.md');
+  writeFiles(root, { 'both.md': 'more\n', 'unstaged.md': 'more\n' });
+  assert.deepEqual(gather(root).worktree.partiallyStaged, [
+    'both.md',
+    'untracked-again.md',
+  ]);
+});
+
+// The bash block of the "Stash" step in SKILL.md, run as an agent would run it.
+function runStashStep(root) {
+  const skill = readFileSync(new URL('../SKILL.md', import.meta.url), 'utf8');
+  const step = skill.slice(skill.indexOf('1. **Stash.**'));
+  const block = step.match(/```bash\n([\s\S]*?)\n\s*```/);
+  assert.ok(block, 'The Stash step in SKILL.md has no bash block.');
+  return spawnSync('bash', ['-c', block[1]], { cwd: root, encoding: 'utf8' });
+}
+
+for (const [operation, marker] of [
+  ['merge', 'MERGE_HEAD'],
+  ['cherry-pick', 'CHERRY_PICK_HEAD'],
+]) {
+  test(`the SKILL.md stash step leaves a ${operation} in progress alone`, () => {
+    const root = conflictingRepo();
+    conflict(root, operation, 'feature');
+    // With the conflict resolved, git stash would succeed and forget the operation.
+    writeFiles(root, { 'page.md': 'resolved\n' });
+    git(root, 'add', 'page.md');
+    const result = runStashStep(root);
+    assert.match(result.stdout, new RegExp(`❌ .*${marker}`));
+    assert.equal(git(root, 'stash', 'list'), '');
+    assert.ok(existsSync(join(root, '.git', marker)));
+    assert.equal(git(root, 'status', '--porcelain'), 'M  page.md\n');
+  });
+}
+
+test('the SKILL.md stash step stashes local changes and prints one entry', () => {
+  const root = makeFixtureRepo({ 'base.md': 'base\n' });
+  writeFiles(root, { 'base.md': 'changed\n', 'new.md': 'new\n' });
+  const result = runStashStep(root);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(
+    result.stdout,
+    /^[0-9a-f]{40} On main: ai-commit-main-\d{8}T\d{6}Z\n$/,
+  );
+  assert.equal(git(root, 'status', '--porcelain'), '');
+});
+
+test('a reword is refused during a merge that left the working tree clean', () => {
+  const root = conflictingRepo();
+  git(root, 'merge', '-q', '--no-commit', '-s', 'ours', 'feature');
+  assert.equal(git(root, 'status', '--porcelain'), '');
+  const before = git(root, 'rev-parse', 'HEAD');
+  const result = rewordCommit(root, 'HEAD', '📝 Reword main');
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stderr, /revert is in progress \(MERGE_HEAD\)/);
+  assert.equal(git(root, 'rev-parse', 'HEAD'), before);
+  assert.ok(existsSync(join(root, '.git', 'MERGE_HEAD')));
+});
+
+test('a pushed commit in a single-branch clone is not reworded as unpushed', () => {
+  const origin = git(pushedBranchRepo(), 'remote', 'get-url', 'origin').trim();
+  const parent = makeFixtureDir();
+  git(parent, 'clone', '-q', '--single-branch', '-b', 'main', origin, 'clone');
+  const root = join(parent, 'clone');
+  git(root, 'config', 'core.hooksPath', '/dev/null');
+  git(root, 'config', 'user.email', 'script-tests@example.invalid');
+  git(root, 'config', 'user.name', 'Script tests');
+  git(root, 'config', 'commit.gpgsign', 'false');
+  git(root, 'switch', '-q', '-c', 'topic');
+  writeFiles(root, { 'topic.md': 'topic\n' });
+  commit(root, 'topic work');
+  git(root, 'push', '-q', '-u', 'origin', 'topic');
+  const before = git(root, 'rev-parse', 'HEAD');
+
+  assert.match(gather(root, '--head').unpushed.pushStateUnknown, /topic/);
+  assert.equal(gather(root, '--commit', 'HEAD').commit.likelyPushed, true);
+  const drafts = makeFixtureDir({
+    'message.md': message('📝 Reword the topic'),
+    [`${shortHash(root, 'HEAD')}.md`]: message('📝 Reword the topic'),
+  });
+  const file = join(drafts, 'message.md');
+  const reword = (...args) => runScript(root, 'apply-commit.mjs', ...args);
+  for (const args of [
+    ['--reword-head', '--message-file', file],
+    ['--reword', 'HEAD', '--message-file', file],
+    ['--reword-unpushed', '--messages-dir', drafts],
+  ]) {
+    const result = reword(...args);
+    assert.equal(result.status, 2, result.stderr + result.stdout);
+    assert.match(
+      result.stderr,
+      /git remote set-branches --add origin topic" and "git fetch origin"/,
+    );
+    assert.equal(git(root, 'rev-parse', 'HEAD'), before);
+  }
+
+  // The advice makes the push visible, so the normal refusal takes over.
+  git(root, 'remote', 'set-branches', '--add', 'origin', 'topic');
+  git(root, 'fetch', '-q', 'origin');
+  assert.equal(gather(root, '--head').unpushed.pushStateUnknown, null);
+  const known = reword('--reword-head', '--message-file', file);
+  assert.equal(known.status, 2, known.stderr + known.stdout);
+  assert.match(known.stderr, /origin\/topic/);
+});
+
+test('an upstream that was deleted needs --unset-upstream or --allow-pushed', () => {
+  const root = pushedBranchRepo();
+  git(root, 'push', '-q', 'origin', '--delete', 'feature');
+  const drafts = makeFixtureDir({ 'message.md': message('📝 Reword it') });
+  const reword = (...extra) =>
+    runScript(
+      root,
+      'apply-commit.mjs',
+      '--reword-head',
+      '--message-file',
+      join(drafts, 'message.md'),
+      ...extra,
+    );
+  const refused = reword();
+  assert.equal(refused.status, 2, refused.stderr + refused.stdout);
+  assert.match(refused.stderr, /git branch --unset-upstream/);
+  const allowed = reword('--allow-pushed');
+  assert.equal(allowed.status, 0, allowed.stderr + allowed.stdout);
+  assert.match(allowed.stdout, /⚠️ /);
+  git(root, 'branch', '--unset-upstream');
+  const unset = reword();
+  assert.equal(unset.status, 0, unset.stderr + unset.stdout);
+});
+
+for (const mode of ['files', 'plan']) {
+  test(`${mode}: a hook that reformats and restages leaves no staged reversal`, () => {
+    const root = makeFixtureRepo({
+      'page.md': 'base\n',
+      'unrelated.md': 'base\n',
+    });
+    const hooks = makeFixtureDir({
+      'pre-commit':
+        '#!/bin/sh\nprintf "formatted\\n" > page.md\nprintf "made by hook\\n" > made.md\ngit add page.md made.md\n',
+    });
+    chmodSync(join(hooks, 'pre-commit'), 0o755);
+    git(root, 'config', 'core.hooksPath', hooks);
+    writeFiles(root, { 'unrelated.md': 'staged only\n' });
+    git(root, 'add', 'unrelated.md');
+    writeFiles(root, { 'page.md': 'unformatted\n' });
+    const result = commitFiles(root, mode, ['page.md']);
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.equal(git(root, 'show', 'HEAD:page.md'), 'formatted\n');
+    assert.equal(git(root, 'show', 'HEAD:made.md'), 'made by hook\n');
+    // Only the work that was staged outside the group is left, still staged.
+    assert.equal(git(root, 'status', '--porcelain'), 'M  unrelated.md\n');
+    assert.equal(git(root, 'show', ':unrelated.md'), 'staged only\n');
+  });
+}
+
+test('plan reads a status over 1 MB, and a slow reader gets every error', () => {
+  const root = makeFixtureRepo({ 'page.md': 'base\n' });
+  git(root, 'config', 'core.hooksPath', '/dev/null');
+  const folder = Array.from({ length: 4 }, () => 'd'.repeat(200)).join('/');
+  const blob = git(root, 'rev-parse', 'HEAD:page.md').trim();
+  const index = spawnSync('git', ['update-index', '--add', '--index-info'], {
+    cwd: root,
+    input: Array.from(
+      { length: 1400 },
+      (_, i) => `100644 ${blob}\t${folder}/${i}\n`,
+    ).join(''),
+    encoding: 'utf8',
+  });
+  assert.equal(index.status, 0, index.stderr);
+  writeFiles(root, { 'page.md': 'changed\n' });
+  const drafts = makeFixtureDir({
+    'plan.json': JSON.stringify({
+      commits: [
+        { title: '📝 Update the page', body: '- Update', files: ['page.md'] },
+      ],
+    }),
+  });
+  const plan = join(drafts, 'plan.json');
+  const partial = runScript(
+    root,
+    'apply-commit-plan.mjs',
+    '--dry-run',
+    '--partial',
+    plan,
+  );
+  assert.equal(partial.status, 0, partial.stderr.slice(0, 500));
+  assert.match(partial.stdout, /1 of 1401 changed file/);
+
+  const script = join(SCRIPTS_DIR, 'apply-commit-plan.mjs');
+  const piped = spawnSync(
+    'sh',
+    [
+      '-c',
+      '"$1" "$2" --dry-run "$3" 2>&1 | { sleep 1; cat; }',
+      'sh',
+      process.execPath,
+      script,
+      plan,
+    ],
+    { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  ).stdout;
+  assert.equal(piped.match(/Unassigned changed file/g).length, 1400);
+  assert.match(piped, /failed with 1400 error\(s\)/);
+});
+
+test('a rename that git add -N recorded makes a complete plan', () => {
+  const body = 'one\ntwo\nthree\nfour\n';
+  const root = makeFixtureRepo({ 'old.md': body });
+  git(root, 'config', 'core.hooksPath', '/dev/null');
+  renameSync(join(root, 'old.md'), join(root, 'new.md'));
+  git(root, 'add', '-N', 'new.md');
+  assert.equal(git(root, 'status', '--porcelain'), ' R old.md -> new.md\n');
+  assert.deepEqual(
+    gather(root).worktree.files.map((file) => file.path),
+    ['new.md', 'old.md'],
+  );
+  const drafts = makeFixtureDir({
+    'plan.json': JSON.stringify({
+      commits: [
+        {
+          title: '🚚 Rename the page',
+          body: '- Rename it',
+          files: ['old.md', 'new.md'],
+        },
+      ],
+    }),
+  });
+  const result = runScript(
+    root,
+    'apply-commit-plan.mjs',
+    join(drafts, 'plan.json'),
+  );
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(git(root, 'show', 'HEAD:new.md'), body);
+  assert.equal(git(root, 'status', '--porcelain'), '');
+});
+
+test('validate accepts one emoji only, whatever the second one is', () => {
+  const check = (title) => {
+    const drafts = makeFixtureDir({ 'message.md': message(title) });
+    return runScript(
+      drafts,
+      'validate-commit-message.mjs',
+      '--file',
+      join(drafts, 'message.md'),
+    );
+  };
+  for (const title of [
+    '📝 Update the page 🎉',
+    '📝 Update 📝 the page',
+    '📝 Update the page ❤️',
+    '📝 Update step 1️⃣',
+    '📝 Update the page 🇯🇵',
+  ]) {
+    const result = check(title);
+    assert.equal(result.status, 1, title);
+    assert.match(result.stderr, /exactly one emoji/);
+  }
+  for (const title of ['📝 Update the Acme™ page #1', '🗑️ Remove 10 pages'])
+    assert.equal(check(title).status, 0, title);
+});
+
+test('a hash that names no commit exits 1', () => {
+  const root = makeFixtureRepo({ 'base.md': 'base\n' });
+  git(root, 'config', 'core.hooksPath', '/dev/null');
+  const gathered = runScript(
+    root,
+    'gather-commit-context.mjs',
+    '--commit',
+    'deadbeef',
+  );
+  assert.equal(gathered.status, 1, gathered.stderr);
+  assert.equal(rewordCommit(root, 'deadbeef', '📝 Reword it').status, 1);
+});
+
+test('the index cleanup keeps what was staged outside the group or after the commit', () => {
+  const root = makeFixtureRepo({
+    'page.md': 'base\n',
+    'unrelated.md': 'base\n',
+  });
+  const hooks = makeFixtureDir({
+    'pre-commit': '#!/bin/sh\ngit add unrelated.md\n',
+    // This hook stages for the next commit, in the real index.
+    'post-commit': '#!/bin/sh\necho next > next.md\ngit add next.md\n',
+  });
+  chmodSync(join(hooks, 'pre-commit'), 0o755);
+  chmodSync(join(hooks, 'post-commit'), 0o755);
+  git(root, 'config', 'core.hooksPath', hooks);
+  writeFiles(root, { 'unrelated.md': 'staged only\n' });
+  git(root, 'add', 'unrelated.md');
+  writeFiles(root, { 'unrelated.md': 'unstaged too\n', 'page.md': 'new\n' });
+  const result = commitFiles(root, 'files', ['page.md']);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(git(root, 'show', 'HEAD:unrelated.md'), 'unstaged too\n');
+  assert.equal(git(root, 'show', ':unrelated.md'), 'staged only\n');
+  assert.equal(git(root, 'show', ':next.md'), 'next\n');
 });

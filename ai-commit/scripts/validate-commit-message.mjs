@@ -8,13 +8,14 @@
 //   node <skill-dir>/scripts/validate-commit-message.mjs --file msg.md
 //   node <skill-dir>/scripts/validate-commit-message.mjs --file msg.md --json
 // Options:
-//   --file <path>         Message file with "Title:" and "Message:" sections.
+//   --file <path>         Message file with "Title:" and "Message:" sections, and an optional "Trailers:" section.
 //   --json                Print errors as JSON instead of plain text.
 //   --help, -h            Show this message.
 // Output:
 // * Prints validation errors on stderr when checks fail.
 // * Exit codes: 0 pass, 1 validation failure, 2 invalid arguments.
 // Version history:
+// * v1.3 - 2026-12-17 - Accept a "Trailers:" section whose lines all have the form "Token: value", and reject every second emoji in the title.
 // * v1.2 - 2026-12-02 - Added to repo.
 
 import {
@@ -35,6 +36,11 @@ Message file format:
   Message:
   - <main change>
   - <supporting detail>
+
+  Trailers:
+  <Token>: <value>
+
+The Trailers section is optional, and only "Token: value" lines may follow it.
 
 Options:
   --file <path>   Message file to validate. Required.
@@ -80,12 +86,15 @@ function parseArgs(argv) {
 
 function main() {
   const options = parseArgs(process.argv.slice(2));
-  const { title, bullets, strayLines } = readMessageFile(options.file);
+  const { title, bullets, strayLines, trailers } = readMessageFile(
+    options.file,
+  );
   const errors = validateMessage(
     title,
     bullets,
     strayLines,
     resolveAllowedEmojis(),
+    trailers,
   );
 
   if (errors.length === 0) {
