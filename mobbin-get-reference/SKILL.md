@@ -41,7 +41,7 @@ Offer two or three recently changed Markdown files that look like specs as optio
      Stop until that is done.
    * If the user declines to authenticate, or `search_screens` is still missing after authentication, tell the user to finish signing in by running `/mcp`, and stop.
 2. **Use the `search_screens` tool.**
-   It takes a natural-language `query`, a required `platform` ("ios" or "web"), a `mode` ("fast" or "deep"), and a `limit`, and it returns real app screenshots with metadata (app name, the canonical Mobbin screen URL, and an image URL).
+   It takes a natural-language `query`, a required `platform` ("ios" or "web"), a `mode` ("standard" or "deep"), and a `limit`, and it returns real app screenshots with metadata (app name, the canonical Mobbin screen URL, and an image URL).
    Do not invent other tools; rely on the schema returned by `ToolSearch` for the exact tool and parameter names.
 3. **Confirm the file exists** and reads as a spec (it describes a feature or interface).
    If it does not, stop and ask the user to confirm the target.
@@ -64,7 +64,9 @@ Offer two or three recently changed Markdown files that look like specs as optio
 3. **Search Mobbin.**
    Call `search_screens` once per query.
    Set `platform` to "web" for admin consoles and other desktop dashboard surfaces, and "ios" only for mobile surfaces.
-   Use `mode: "fast"` and a `limit` of roughly 8 to 10 per query so there is room to curate.
+   Mobbin has no Android screens, so an Android surface searches "ios"; say in the report and in the appended section that those references are iOS.
+   Use `mode: "deep"` when the query names visible parts or states, as the examples above do, and `mode: "standard"` when it names only a screen type.
+   Set a `limit` of roughly 8 to 10 per query so there is room to curate.
 4. **Curate the matches.**
    Select the three to six most relevant results.
    When choosing:
