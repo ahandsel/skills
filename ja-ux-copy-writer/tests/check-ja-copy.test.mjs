@@ -9,6 +9,9 @@
 // Output:
 // * node:test results; each test writes its fixtures to a temporary folder that is removed afterward.
 // Version history:
+// * v1.3 - 2026-12-17 - Add tests for more placeholder forms, the `#` of plural options, ICU
+//   selectors, text that only looks like a placeholder, the cell count, CR line endings, mixed
+//   spacing in one cell, and a slow pipe.
 // * v1.2 - 2026-12-08 - Add tests for placeholders and tags inside ICU option bodies; rename the
 //   fixture keys of the clean CSV.
 // * v1.1 - 2026-12-08 - Add tests for case-sensitive skip markers, an unreadable file, and a folder.
@@ -392,4 +395,205 @@ test('--help prints usage and exits 0', () => {
   });
   assert.equal(result.status, 0);
   assert.match(result.stdout, /^Usage: node check-ja-copy\.mjs/);
+});
+
+// Build a CSV with one row per [key, English, Japanese] entry.
+function copyCsv(name, rows) {
+  const quote = (cell) => `"${cell.replace(/"/g, '""')}"`;
+  return fixture(
+    name,
+    ['key_name,en,ja', ...rows.map((row) => row.map(quote).join(',')), ''].join(
+      '\n',
+    ),
+  );
+}
+
+test('every placeholder form that the Japanese drops is an error', () => {
+  for (const [en, ja, check_, token] of [
+    ['Due {date, date, long}', '期限', 'placeholders', '{date, date}'],
+    ['{n, number}', '件数', 'placeholders', '{n, number}'],
+    [
+      'Pay {price, number, ::currency/USD}',
+      '支払う',
+      'placeholders',
+      '{price, number}',
+    ],
+    ['%ld files', 'ファイル', 'placeholders', '%ld'],
+    ['%1$lu files', 'ファイル', 'placeholders', '%1$lu'],
+    ['%zu bytes', 'バイト', 'placeholders', '%zu'],
+    ['Hi %(name)s', 'こんにちは', 'placeholders', '%(name)s'],
+    ['%(count)d left', '残り', 'placeholders', '%(count)d'],
+    ['Read the <0>terms</0>', '規約を読む', 'markup', '<0>, </0>'],
+    ['One<1/>two', '一二', 'markup', '<1/>'],
+    ['{0, plural, other {# files}}', 'ファイル', 'icu', '{0, plural}'],
+  ]) {
+    const { status, report } = check(copyCsv('form.csv', [['a_msg', en, ja]]));
+    assert.equal(status, 1, en);
+    const found = report.tables[0].findings;
+    assert.deepEqual(
+      found.map((f) => f.check),
+      [check_],
+      en,
+    );
+    assert.ok(found[0].message.endsWith(`missing ${token}`), found[0].message);
+  }
+});
+
+test('the same placeholder forms pass when the Japanese keeps them', () => {
+  const { status, report } = check(
+    copyCsv('kept.csv', [
+      // The Japanese may need another date style.
+      ['a_msg', 'Due {date, date, long}', '期限：{date, date, ::yMMMd}'],
+      ['b_msg', '%ld of %(total)d', '%(total)d 件中 %ld 件'],
+      ['c_msg', 'Read the <0>terms</0>', '<0>規約</0>を読む'],
+      [
+        'd_msg',
+        '{0, plural, one {# file} other {# files}}',
+        '{0, plural, other {# 件}}',
+      ],
+    ]),
+  );
+  assert.equal(status, 0, JSON.stringify(report, null, 2));
+});
+
+test('a dropped # in a plural option and a selector that the English lacks are errors', () => {
+  const { status, report } = check(
+    copyCsv('icu-hash.csv', [
+      [
+        'a_hash_msg',
+        '{n, plural, one {# file} other {# files}}',
+        '{n, plural, other {ファイル}}',
+      ],
+      [
+        'b_translated_msg',
+        '{role, select, owner {Owner} other {Member}}',
+        '{role, select, 所有者 {所有者} other {メンバー}}',
+      ],
+      [
+        'c_nested_msg',
+        '{n, plural, other {{kind, select, file {# files} other {# items}}}}',
+        '{n, plural, other {{kind, select, file {ファイル} other {# 件}}}}',
+      ],
+    ]),
+  );
+  assert.equal(status, 1);
+  assert.deepEqual(
+    report.tables[0].findings.map((f) => `${f.key}:${f.check}:${f.message}`),
+    [
+      'a_hash_msg:icu-option:the "other" option of {n, plural} differs from the English: missing #',
+      'b_translated_msg:icu-option:the Japanese {role, select} has a "所有者" option, which the English does not have',
+      'c_nested_msg:icu-option:the "file" option of {kind, select} in the "other" option of {n, plural} differs from the English: missing #',
+    ],
+  );
+});
+
+test('text that only looks like a placeholder is not an error', () => {
+  const { status, report } = check(
+    copyCsv('lookalike.csv', [
+      ['a_msg', 'Issue #5 is closed', 'チケット 5 を完了しました'],
+      ['b_msg', '50% off today', '今日は半額'],
+      ['c_msg', '20% less (sale)', '2 割引（セール）'],
+      ['d_msg', '100% (beta)', '完了（ベータ版）'],
+      ['e_msg', 'I <3 you, 1 <2 and 3> 2', '大好き'],
+      [
+        'f_msg',
+        '{role, select, owner {Rank #1} other {Member}}',
+        '{role, select, owner {首位} other {メンバー}}',
+      ],
+      [
+        'g_msg',
+        "{n, plural, other {# files in '#'general}}",
+        '{n, plural, other {全体チャンネルに # 件}}',
+      ],
+      ['h_msg', '{n, plural, other {# files}}', '{n, plural, other {# 件}}'],
+    ]),
+  );
+  assert.equal(status, 0, JSON.stringify(report, null, 2));
+});
+
+test('a row whose cell count differs from the header is an error, also without English', () => {
+  const path = fixture(
+    'cells.csv',
+    [
+      'key_name,en,ja',
+      'a_ok_msg,Save,保存',
+      'b_long_msg,Hello, you,こんにちは',
+      'c_short_msg',
+      ',',
+      '',
+    ].join('\n'),
+  );
+  const { status, report } = check(path);
+  assert.equal(status, 1);
+  assert.deepEqual(
+    report.tables[0].findings
+      .filter((f) => f.check === 'cell-count')
+      .map((f) => `${f.line}:${f.key}`),
+    ['3:b_long_msg', '4:c_short_msg'],
+  );
+});
+
+test('CR-only and CRLF files are read like LF files', () => {
+  const csv = [
+    'key_name,en,ja',
+    'a_msg,"Line one\nHi {name}","1 行目\n{name} さん"',
+    'b_msg,Hi {name},こんにちは',
+    '',
+  ].join('\n');
+  const md = [
+    '## UX copy',
+    '',
+    '| Key | English | ja |',
+    '| --- | --- | --- |',
+    '| b_msg | Hi {name} | こんにちは |',
+    '',
+  ].join('\n');
+  for (const [name, text] of [
+    ['endings.csv', csv],
+    ['endings.md', md],
+  ]) {
+    const expected = check(fixture(name, text)).report.tables;
+    assert.equal(expected[0].findings.length, 1);
+    for (const ending of ['\r', '\r\n']) {
+      const path = fixture(name, text.replaceAll('\n', ending));
+      const { status, report } = check(path);
+      assert.equal(status, 1, `${name} with ${JSON.stringify(ending)}`);
+      assert.deepEqual(report.tables, expected);
+    }
+  }
+});
+
+test('mixed spacing in one cell is a warning, and a token does not count as a space', () => {
+  const { report } = check(
+    copyCsv('mixed.csv', [
+      ['a_msg', 'Open with AI on iPhone', 'AI機能を iPhone で開く'],
+      ['b_msg', 'ID {id} of AI', 'ID{id}のAI機能'],
+      ['c_msg', '100%% of AI', '100%%のAI機能'],
+    ]),
+  );
+  assert.deepEqual(
+    report.tables[0].findings.map((f) => `${f.key}:${f.check}:${f.message}`),
+    ['a_msg:spacing:mixes spaced and unspaced alphanumerics in one cell'],
+  );
+});
+
+test('a large report survives a slow pipe', () => {
+  const count = 2000;
+  const path = copyCsv(
+    'large.csv',
+    Array.from({ length: count }, (_, i) => [`row_${i}_msg`, 'Hi {name}', '']),
+  );
+  const piped = spawnSync(
+    'sh',
+    [
+      '-c',
+      '{ "$0" "$1" "$2" --json; echo "exit $?" >&2; } | (sleep 1; cat)',
+      process.execPath,
+      CHECKER,
+      path,
+    ],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  );
+  assert.match(piped.stderr, /^exit 1$/m, piped.stderr);
+  assert.equal(JSON.parse(piped.stdout).tables[0].findings.length, count);
 });

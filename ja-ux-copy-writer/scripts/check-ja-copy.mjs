@@ -10,17 +10,24 @@
 //   `{skip}` or `{userInput}`, case-sensitive, as the pull and push scripts match them), and
 //   Markdown tables under a heading that starts with "Skipped".
 // * Errors: an empty Japanese cell, placeholders that differ from the English (`{{name}}`,
-//   `{name}`, `%s`, `%d`, `%1$s`, and similar), HTML tags that differ, ICU plural or select
-//   blocks that differ, placeholders or tags inside an ICU option body that differ, a Japanese
-//   ICU block without the `other` option that the English has, a leading or trailing space
-//   (CSV only), half-width katakana, and full-width ASCII letters or digits.
+//   `{name}`, `{date, date, long}`, `%s`, `%ld`, `%1$s`, `%(name)s`, and similar), HTML tags and
+//   numbered tags such as `<0>` that differ, ICU plural or select blocks that differ,
+//   placeholders, tags, or the `#` count inside an ICU option body that differ, a Japanese ICU
+//   block without the `other` option that the English has, a Japanese ICU option whose selector
+//   the English does not have, a leading or trailing space (CSV only), half-width katakana,
+//   full-width ASCII letters or digits, and a row whose cell count differs from the header.
+// * An ICU argument such as `{date, date, long}` counts by its name and type, because the
+//   Japanese may need another format style.
 // * ICU option bodies: each Japanese option is compared with the English option of the same
 //   selector, and the English `other` always needs a Japanese `other` with the same placeholders
-//   and tags, because Japanese often keeps only `other`.
+//   and tags, because Japanese often keeps only `other`. An English option that the Japanese
+//   drops is not reported for the same reason.
+// * A `#` counts only inside a plural or selectordinal option, where it stands for the number.
+//   Anywhere else, and inside the ICU quotes `'#'`, it is plain text.
 // * Warnings: a different number of line breaks or literal `\n` sequences, Japanese identical to
 //   the English, `，．` punctuation mixed with `、。` (in one row or across rows), spacing between
-//   Japanese and alphanumerics that differs from most rows, and a Japanese column inside a
-//   Figma sync table.
+//   Japanese and alphanumerics that differs from most rows or within one cell, and a Japanese
+//   column inside a Figma sync table.
 // * Read-only: the script never edits the file.
 //
 // Usage:
@@ -37,6 +44,10 @@
 //   table with English and Japanese columns.
 //
 // Version history:
+// * v1.3 - 2026-12-17 - Compare ICU arguments such as `{date, date, long}`, `%ld`, `%(name)s`,
+//   numbered tags, and the `#` count of plural options; report a Japanese ICU selector that the
+//   English does not have, a short row without English, and mixed spacing in one cell; read
+//   files with CR line endings; let a large report drain before the process ends.
 // * v1.2 - 2026-12-08 - Compare the placeholders, tags, and nested ICU blocks inside ICU option
 //   bodies, and report a Japanese ICU block that lacks the English `other` option.
 // * v1.1 - 2026-12-08 - Match the skip markers exactly and case-sensitively, like the pull and push
@@ -68,12 +79,19 @@ const SPACED_RE = new RegExp(
   `${JA_CHAR} [A-Za-z0-9]|[A-Za-z0-9] ${JA_CHAR}`,
   'u',
 );
-const ICU_START_RE =
-  /^\{\s*([A-Za-z_][\w]*)\s*,\s*(plural|select|selectordinal)\s*,/;
+const ICU_START_RE = /^\{\s*(\w+)\s*,\s*(plural|select|selectordinal)\s*,/;
+// An ICU argument with a type and an optional style, such as {date, date, long}.
+const ICU_ARGUMENT_RE =
+  /^\{\s*([\w.-]+)\s*,\s*(number|date|time|spellout|ordinal|duration)\s*(?:,[^{}]*)?\}/;
 const DOUBLE_BRACE_RE = /^\{\{\s*([^{}]+?)\s*\}\}/;
 const SINGLE_BRACE_RE = /^\{\s*([\w.-]+)\s*\}/;
-const PRINTF_RE = /%(?:\d+\$)?[-+0#]*\d*(?:\.\d+)?[sdifuxXeEgGc@]/g;
-const TAG_RE = /<(\/?)([A-Za-z][\w-]*)(?:\s[^<>]*)?(\/?)>/g;
+// The argument is a position (%1$s) or a name (%(name)s), and an integer or %f can have a length modifier (%ld, %zu).
+const PRINTF_RE =
+  /%(?:\d+\$|\([\w.-]+\))?[-+0#]*\d*(?:\.\d+)?(?:[sdifuxXeEgGc@]|(?:hh?|ll?|[qjzt])[diuxXf])/g;
+// HTML tags, and the numbered tags of translation libraries (<0>...</0>), which have no attributes.
+const TAG_RE = /<(\/?)(?:([A-Za-z][\w-]*)(?:\s[^<>]*)?|(\d+)\s*)(\/?)>/g;
+// Stands in for a token that was cut out, so the characters around it do not look joined or spaced.
+const TOKEN_GAP = '\u0000';
 
 function printUsage() {
   console.log(
@@ -150,6 +168,7 @@ function detectFormat(file, override) {
 }
 
 // RFC 4180 parser that records the line number where each record starts.
+// It expects \n line endings, which readInput makes.
 function parseCsv(text) {
   const records = [];
   let fields = [];
@@ -176,7 +195,7 @@ function parseCsv(text) {
         }
       } else {
         if (ch === '\n') line += 1;
-        if (ch !== '\r' || text[i + 1] !== '\n') field += ch;
+        field += ch;
       }
     } else if (ch === '"') {
       if (field.trim() !== '') {
@@ -189,8 +208,6 @@ function parseCsv(text) {
     } else if (ch === ',') {
       fields.push(field);
       field = '';
-    } else if (ch === '\r') {
-      // Ignore; the following \n ends the record.
     } else if (ch === '\n') {
       pushRecord();
       line += 1;
@@ -238,7 +255,7 @@ function decodeMarkdownCell(cell) {
 }
 
 function parseMarkdownTables(text) {
-  const lines = text.split(/\r?\n/);
+  const lines = text.split('\n');
   const tables = [];
   let fence = null;
   let heading = null;
@@ -366,22 +383,29 @@ function extractTokens(text) {
             end - 1,
           );
           icuBlocks.push({ name, options: options ?? new Map() });
-          rest += ' ';
+          rest += TOKEN_GAP;
           i = end;
           continue;
         }
       }
+      const argumentMatch = tail.match(ICU_ARGUMENT_RE);
+      if (argumentMatch) {
+        bump(placeholders, `{${argumentMatch[1]}, ${argumentMatch[2]}}`);
+        rest += TOKEN_GAP;
+        i += argumentMatch[0].length;
+        continue;
+      }
       const doubleMatch = tail.match(DOUBLE_BRACE_RE);
       if (doubleMatch) {
         bump(placeholders, `{{${doubleMatch[1]}}}`);
-        rest += ' ';
+        rest += TOKEN_GAP;
         i += doubleMatch[0].length;
         continue;
       }
       const singleMatch = tail.match(SINGLE_BRACE_RE);
       if (singleMatch) {
         bump(placeholders, `{${singleMatch[1]}}`);
-        rest += ' ';
+        rest += TOKEN_GAP;
         i += singleMatch[0].length;
         continue;
       }
@@ -389,19 +413,23 @@ function extractTokens(text) {
     rest += text[i];
     i += 1;
   }
-  const withoutPercent = rest.replace(/%%/g, ' ');
+  const withoutPercent = rest.replace(/%%/g, TOKEN_GAP);
   for (const match of withoutPercent.matchAll(PRINTF_RE))
     bump(placeholders, match[0]);
   for (const match of withoutPercent.matchAll(TAG_RE)) {
-    const name = match[2].toLowerCase();
-    bump(tags, match[1] ? `</${name}>` : match[3] ? `<${name}/>` : `<${name}>`);
+    const name = (match[2] ?? match[3]).toLowerCase();
+    bump(tags, match[1] ? `</${name}>` : match[4] ? `<${name}/>` : `<${name}>`);
   }
-  const plain = withoutPercent.replace(PRINTF_RE, ' ').replace(TAG_RE, ' ');
+  const plain = withoutPercent
+    .replace(PRINTF_RE, TOKEN_GAP)
+    .replace(TAG_RE, TOKEN_GAP);
   return {
     placeholders,
     icu,
     icuBlocks,
     tags,
+    // Text inside nested ICU blocks is already cut out, so this counts this level only.
+    hashes: (plain.replace(/'#'/g, '').match(/#/g) ?? []).length,
     lineBreaks: (text.match(/\n/g) ?? []).length,
     literalNewlines: (text.match(/\\n/g) ?? []).length,
     plain,
@@ -426,7 +454,8 @@ function diffTokens(expected, actual) {
 // blocks that the English and the Japanese share (paired by name and order). Japanese often
 // keeps only `other`, so each Japanese option is compared with the English option of the same
 // selector, and the English `other` always needs a Japanese `other` with the same tokens.
-function diffIcuOptions(enBlocks, jaBlocks, where = '') {
+// `inPlural` is true inside a plural option, where a nested select still uses `#` for the number.
+function diffIcuOptions(enBlocks, jaBlocks, where = '', inPlural = false) {
   const problems = [];
   const jaByName = new Map();
   for (const block of jaBlocks) {
@@ -445,11 +474,24 @@ function diffIcuOptions(enBlocks, jaBlocks, where = '') {
         `the Japanese ${enBlock.name}${where} has no "other" option, which the English has`,
       );
     }
+    const countsHashes =
+      inPlural || /, (plural|selectordinal)\}$/.test(enBlock.name);
     for (const [selector, jaBody] of jaBlock.options) {
-      if (!enBlock.options.has(selector)) continue;
+      if (!enBlock.options.has(selector)) {
+        problems.push(
+          `the Japanese ${enBlock.name}${where} has a "${selector}" option, which the English does not have`,
+        );
+        continue;
+      }
       const enTokens = extractTokens(enBlock.options.get(selector));
       const jaTokens = extractTokens(jaBody);
-      const combined = (t) => new Map([...t.placeholders, ...t.tags, ...t.icu]);
+      const combined = (t) =>
+        new Map([
+          ...t.placeholders,
+          ...t.tags,
+          ...t.icu,
+          ...(countsHashes && t.hashes > 0 ? [['#', t.hashes]] : []),
+        ]);
       const diff = diffTokens(combined(enTokens), combined(jaTokens));
       if (diff.missing.length + diff.extra.length > 0) {
         problems.push(
@@ -461,6 +503,7 @@ function diffIcuOptions(enBlocks, jaBlocks, where = '') {
           enTokens.icuBlocks,
           jaTokens.icuBlocks,
           ` in the "${selector}" option of ${enBlock.name}${where}`,
+          countsHashes,
         ),
       );
     }
@@ -504,11 +547,11 @@ function checkTable(table, format) {
     const en = cell(enIndex);
     const ja = cell(jaIndex);
     const key = keyIndex === -1 ? null : cell(keyIndex).trim() || null;
-    if (en.trim() === '' || (key && SKIP_MARKERS.has(key))) {
-      skipped += 1;
-      continue;
-    }
-    if (row.fields.length !== table.header.length) {
+    // Check the cell count before the skip rules, because a short or shifted row can look like a row without English.
+    if (
+      row.fields.length !== table.header.length &&
+      row.fields.some((field) => field.trim() !== '')
+    ) {
       add(
         row.line,
         key,
@@ -516,6 +559,10 @@ function checkTable(table, format) {
         'cell-count',
         `row has ${row.fields.length} cells but the header has ${table.header.length}`,
       );
+    }
+    if (en.trim() === '' || (key && SKIP_MARKERS.has(key))) {
+      skipped += 1;
+      continue;
     }
     if (ja.trim() === '') {
       add(row.line, key, 'error', 'empty-ja', 'the Japanese cell is empty');
@@ -664,6 +711,16 @@ function checkConsistency(rows, add) {
     }
   }
 
+  for (const row of rows) {
+    if (SPACED_RE.test(row.plain) && UNSPACED_RE.test(row.plain))
+      add(
+        row.line,
+        row.key,
+        'warning',
+        'spacing',
+        'mixes spaced and unspaced alphanumerics in one cell',
+      );
+  }
   const spaced = rows.filter(
     (r) => SPACED_RE.test(r.plain) && !UNSPACED_RE.test(r.plain),
   );
@@ -696,14 +753,15 @@ function loadTables(text, format) {
   ];
 }
 
-// Read the input file, mapping every file-system error to a ConfigError (exit 2).
+// Read the input file with every line ending as \n, mapping every file-system error to a ConfigError (exit 2).
+// Some spreadsheet apps save a CSV with CR only, which would otherwise read as one long line.
 function readInput(file) {
   if (!existsSync(file)) throw new ConfigError(`file not found: ${file}`);
   try {
     if (!statSync(file).isFile()) {
       throw new ConfigError(`not a file: ${file}; pass a CSV or Markdown file`);
     }
-    return readFileSync(file, 'utf8');
+    return readFileSync(file, 'utf8').replace(/\r\n?/g, '\n');
   } catch (error) {
     if (error instanceof ConfigError) throw error;
     throw new ConfigError(`cannot read ${file}: ${error.message}`);
@@ -795,7 +853,8 @@ try {
   const report = run(args);
   if (args.json) console.log(JSON.stringify(report, null, 2));
   else printReport(report);
-  process.exit(report.result === 'ok' ? 0 : 1);
+  // Set the code instead of calling process.exit(), which cuts off a large report in a pipe.
+  process.exitCode = report.result === 'ok' ? 0 : 1;
 } catch (error) {
   if (error instanceof ConfigError) {
     console.error(`❌ ${error.message}`);
