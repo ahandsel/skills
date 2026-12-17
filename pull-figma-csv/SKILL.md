@@ -37,9 +37,10 @@ In the commands below, `<skill-dir>` is the folder that holds this `SKILL.md`.
 
 * [`build-csv.mjs`](./scripts/build-csv.mjs) - build a fresh CSV from a saved `use_figma` payload: applies the skip rules, sorts into reading order, encodes every cell, and builds the per-node URLs.
   Refuses to overwrite an existing file (use `refresh-csv.mjs` for updates, or `--force` to replace).
+  Even with `--force`, it names the rows with unpushed edits and stops, unless `--discard-edits` is given too.
   Also writes the [source file](#source-file) that records the root node for later refreshes.
 * [`refresh-csv.mjs`](./scripts/refresh-csv.mjs) - apply a re-pull to an existing CSV: updates only rows whose `Figma ID` is already in the file, never overwrites `TODO:` rows, removes rows whose layer is now a skip marker or not effectively visible, and lists the new layers found by the root scan (`--scan`) as candidates without importing them unless `--import` says so.
-  It refuses a CSV whose rows name more than one Figma file, moves every row to a new file given with `--url`, and keeps the file's line endings.
+  It prints the old and new text of every updated row, refuses a CSV whose rows name more than one Figma file unless `--url` says which one to keep, moves every row to the file given with `--url`, and keeps the file's line endings.
   Supports `--dry-run` and `--report`.
 * [`check-csv.mjs`](./scripts/check-csv.mjs) - validate a CSV (structure, header, IDs, statuses, URL/ID agreement).
   Run it before refreshing a file that humans or spreadsheets may have edited, and after every write.
@@ -168,6 +169,9 @@ See [Re-pulling an existing CSV](#re-pulling-an-existing-csv).
    The script applies the [skip rules](#what-to-skip-and-what-to-flag), sorts rows into reading order (`y` then `x`), encodes every cell per the [cell-encoding contract](#cell-encoding-contract), and builds the deep links per the [per-node URL contract](#per-node-url-contract).
    It also writes the [source file](#source-file) next to the CSV, which records the root node for later refreshes.
    It refuses to overwrite an existing file: refresh an existing CSV with `refresh-csv.mjs` instead (see [Re-pulling an existing CSV](#re-pulling-an-existing-csv)), or pass `--force` only when the user explicitly wants a full replacement.
+   With `--force`, the script still refuses when the existing file holds rows with unpushed edits (`TODO:`, or any other `Status` than `Pulled` and `Pushed`), and names them.
+   Show those rows to the user, and add `--discard-edits` only after the user agrees to lose them.
+   It also refuses a payload whose `count` does not match its number of rows, because rows were then lost while saving; save the result again.
 
 7. **Validate.**
    Run `check-csv.mjs` on the written file; it must exit 0.
@@ -284,6 +288,7 @@ Only the rows whose `Figma ID` is already in the file are refreshed; new text la
 1. **Validate first.**
    Run `check-csv.mjs` on the file.
    Humans and spreadsheets edit these files between pulls; fix reported errors before refreshing.
+   A `TODO:` row whose `Figma URL` names another layer than its `Figma ID` is an error, because a push would write it to the wrong layer; ask the user which of the two cells is right.
 2. **Find the root node.**
    Read `rootId` and `fileKey` from the CSV's [source file](#source-file) (for example, `figma-sync/settings-page.source.json`).
    The root is the frame, page, or component the CSV was first pulled from.
@@ -291,6 +296,7 @@ Only the rows whose `Figma ID` is already in the file are refreshed; new text la
    If the user only wants the existing rows refreshed, skip step 4 and report that new text layers were not looked for.
    Pass the `fileKey` explicitly on every `use_figma` call; without a source file, derive it from the `Figma URL` column (the branch key for a branch URL).
    When the user wants the CSV to follow another file, such as a branch of the main file, fetch from that file and pass its URL to `refresh-csv.mjs` with `--url` in steps 5 and 7.
+   Do the same when the script refuses a CSV whose rows name more than one file, or warns that the source file and the rows name different files: ask the user which file the CSV belongs to, and use that file's URL.
 3. **Fetch current values by ID.**
    Read the `Figma ID` column and fetch exactly those IDs via `use_figma`, in chunks of about 40 IDs per call:
 
@@ -362,9 +368,16 @@ Only the rows whose `Figma ID` is already in the file are refreshed; new text la
 
    Without `--scan`, the script warns that new text layers were not looked for.
 
-6. **Ask the user** about anything the report lists under `todoConflicts` (CSV value vs current Figma value - keep the local edit or take the Figma value?) and `newCandidates` (which new layers to import - offer a per-layer choice: individual layers, all, or none).
+6. **Ask the user** about anything the report lists under `updated`, `todoConflicts`, and `newCandidates`:
+   * `updated` - the dry run prints the CSV text and the Figma text of each row that the refresh would overwrite.
+     The CSV text is either older Figma text or an edit made without setting `TODO:`, and the script cannot tell which.
+     Show these rows to the user, and set the `Status` cell of each row to keep to `TODO:` before step 7.
+   * `todoConflicts` - CSV value vs current Figma value: keep the local edit or take the Figma value?
+   * `newCandidates` - which new layers to import: offer a per-layer choice of individual layers, all, or none.
+
    If the user gives no clear answer, import nothing.
    When the user chooses the Figma value for a `TODO:` conflict, change that row's `Status` cell to `Pulled` and re-run; the refresh then overwrites it.
+
 7. **Apply.**
    Re-run without `--dry-run`, with the same `--rows` and `--scan` files, passing the user's decision as `--import none` (default), `--import all`, or `--import id1,id2`.
 8. **Validate and report.**
@@ -379,17 +392,21 @@ What the script enforces:
 * Row order is preserved and untouched rows are kept byte-for-byte, so a user re-sort in a spreadsheet survives the refresh.
   Imported rows are inserted at their Figma reading-order position (`y` then `x`).
 * Rows whose `Status` is `Pulled` or `Pushed` get the current Figma `Key`, `English`, and `Figma URL`, and `Status` is set back to `Pulled`.
+  The old and new text of each changed row is printed, in the dry run and in the real run.
 * Rows whose `Status` is `TODO:` are never overwritten; differences are reported as conflicts.
 * Rows whose layer is now named a skip marker (`{skip}` or `{userInput}`) are removed and reported; a `TODO:` row in that state is kept and reported as a conflict instead.
 * Rows whose layer is no longer effectively visible (hidden on the TEXT layer or any ancestor, or opacity 0 on the chain) are removed for `Pulled`/`Pushed` rows and reported; a `TODO:` row in that state is kept and reported as a `hidden` conflict instead.
 * Rows whose layer was deleted in Figma (`missing: true`) are kept and reported; deleting them is the user's call.
 * Rows whose ID is absent from the payload entirely are kept and reported as `unfetched` - re-run the fetch for those IDs.
+  A payload whose `n` or `count` does not match its number of rows gets a warning.
 * The deep-link URL prefix is derived from the CSV's own `Figma URL` column (override with `--url`); a new Figma URL from the user is not required.
-* A CSV whose rows already name more than one Figma file is refused with exit 1, and nothing is written.
+  `--url` must be a full Figma file URL; a bare file key is refused.
+* A CSV whose rows already name more than one Figma file is refused with exit 1, and nothing is written, unless `--url` gives the file to keep.
   A branch URL's branch key counts as its own file key, because a branch keeps its main file's node IDs and its rows cannot be told apart by ID.
-  Ask the user which file the CSV belongs to.
+  Ask the user which file the CSV belongs to, fetch the rows from that file, and pass its URL with `--url`, which moves every row to it.
 * When `--url` gives a URL prefix that the CSV does not use yet (for example, the branch of the main file), every row's `Figma URL` moves to it, `TODO:` rows and kept rows included, and the report lists the kept rows in `urlRewritten`.
   The `url` and `fileKey` of the source file move with it, so the next refresh and the next push read the same file.
+  Without `--url`, a source file that names another file than the rows gets a warning.
 * A rewrite keeps the file's line endings (CRLF or LF).
   When no row changes, the file is not written at all, so its bytes stay the same.
 
