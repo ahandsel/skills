@@ -7,10 +7,13 @@
 //     Renames are read from commits only, so commit a source rename before you run the check.
 //   * Frontmatter parity (with --field): paired pages agree on each named top-level frontmatter field, using the given default when a page leaves the field out.
 //   * Heading parity (with --headings): paired pages have the same sequence of heading levels, outside fenced code blocks.
-//   * Staleness (with --stale): the source page's last commit is newer than the target page's last commit.
+//   * Staleness (with --stale): the source page's last commit is newer than the target page's last commit, by commit time.
+//     The author time is not used, because a rebase, a cherry-pick, or a late merge keeps an old author time on a new change.
+//     A shallow clone gives every older page the time of its oldest commit, so the script warns there and does not call the pairs at parity.
 //     Stale pairs are warnings and do not change the exit code, because a newer source commit does not always change the meaning.
 //     When no other problem is found, the summary line counts them: "N page pair(s) at parity, M may be stale".
 // * Pages are listed with `git ls-files -z`, so untracked files are ignored; commit or stage new pages before you trust a clean result.
+//   A tree with no tracked .md page is a configuration error, because comparing nothing would look like parity.
 // * README.md files are skipped unless --include-readme is passed, because doc sites usually exclude them.
 // * When one tree sits inside the other, such as --source docs --target docs/ja, the inner tree's pages are left out of the outer tree's list.
 // * A leading UTF-8 BOM is dropped before the frontmatter and headings are read.
@@ -23,9 +26,10 @@
 //   node <skill-dir>/scripts/check-parity.mjs --headings --stale --json
 // Output:
 // * One ❌ line per missing counterpart, field mismatch, or heading mismatch, one ↪️ line per source rename with the suggested `git mv`, one ⚠️ line per stale pair, and a final summary line.
-// * With --json: { source, target, pairs, missing: [...], renamed: [{ from, to, command }], fieldMismatches: [...], headingMismatches: [...], stale: [...] } on stdout.
-// * Exit codes: 0 = trees at parity (stale pairs may remain, as warnings), 1 = drift found (an orphan, a rename, or a field or heading mismatch), 2 = configuration error (bad arguments, not a git checkout, or an unreadable page).
+// * With --json: { source, target, pairs, missing: [...], renamed: [{ from, to, command }], fieldMismatches: [...], headingMismatches: [...], stale: [...], shallow } on stdout, where `shallow` is true when --stale ran in a shallow clone.
+// * Exit codes: 0 = trees at parity (stale pairs may remain, as warnings), 1 = drift found (an orphan, a rename, or a field or heading mismatch), 2 = configuration error (bad arguments, not a git checkout, a tree with no tracked .md page, or an unreadable page).
 // Version history:
+// * v2.2 - 2026-12-17 - Exit 2 when a tree has no tracked .md page; compare commit times instead of author times for --stale, and warn in a shallow clone; do not read a one-line code span as a code fence; list trees larger than 1 MB, and name the real reason when a git command fails; let a large report drain before the process ends.
 // * v2.1 - 2026-12-08 - Report a committed source rename as a rename with a `git mv` for the target page; leave a tree nested in the other tree out of its list; drop a leading UTF-8 BOM before reading frontmatter; count stale pairs in the summary line instead of calling every pair at parity.
 // * v2.0 - 2026-12-02 - Generalized for use as a standalone skill: configurable source and target trees, repeatable --field checks with defaults, opt-in --headings and --stale checks, --json output, and no YAML package dependency.
 // * v1.0 - 2026-07-30 - Initial release.
@@ -48,6 +52,7 @@ Options:
   --headings             Compare the heading level sequence of paired pages.
   --stale                Warn when the source page has a newer commit than the target.
                          Stale pairs do not change the exit code.
+                         It needs the full history, so it warns in a shallow clone.
   --include-readme       Check README.md files too (skipped by default).
   --root <dir>           Repository root (default: git rev-parse --show-toplevel).
   --json                 Emit machine-readable JSON.
@@ -59,11 +64,23 @@ A committed source rename is reported with a git mv that moves the target page.
 Exit codes:
   0  trees at parity (stale pairs may remain, as warnings)
   1  drift found: an orphan, a rename, or a field or heading mismatch
-  2  configuration error`;
+  2  configuration error, or a tree with no tracked .md page`;
+
+// Node.js stops a child process at 1 MB of output by default, which a large tree can exceed.
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 
 function fail(message) {
   console.error(`❌ ${message}`);
   process.exit(2);
+}
+
+// Say why a git command failed; a command that did not finish has an error instead of a message.
+function gitReason(result) {
+  return (
+    result.error?.message ||
+    result.stderr?.trim() ||
+    `git exited with ${result.status}`
+  );
 }
 
 // Parse a scalar the way YAML reads a plain or quoted top-level value.
@@ -168,12 +185,13 @@ function listPages(root, tree, includeReadme, nested) {
   const result = spawnSync('git', ['ls-files', '-z', '--', tree], {
     cwd: root,
     encoding: 'utf8',
+    maxBuffer: GIT_MAX_BUFFER,
   });
   if (result.status !== 0)
-    fail(`could not list files in ${tree} (not a git checkout?)`);
+    fail(`could not list files in ${tree}: ${gitReason(result)}`);
   const prefix = `${tree}/`;
   const nestedPrefix = nested?.startsWith(prefix) ? `${nested}/` : null;
-  return new Set(
+  const pages = new Set(
     result.stdout
       .split('\0')
       .filter((path) => path.startsWith(prefix) && path.endsWith('.md'))
@@ -181,6 +199,11 @@ function listPages(root, tree, includeReadme, nested) {
       .filter((path) => includeReadme || !/(^|\/)README\.md$/.test(path))
       .map((path) => path.slice(prefix.length)),
   );
+  if (pages.size === 0)
+    fail(
+      `no tracked .md page in ${tree}; stage new pages, and check the spelling and the letter case of the path`,
+    );
+  return pages;
 }
 
 function readText(root, path) {
@@ -224,7 +247,8 @@ function readHeadingLevels(text) {
   const levels = [];
   let fence = null;
   for (const line of body.split(/\r?\n/)) {
-    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    // A backtick fence has no other backtick on its line; ```npm i``` is a code span.
+    const fenceMatch = line.match(/^\s{0,3}(`{3,}(?!.*`)|~{3,})/);
     if (fenceMatch) {
       const marker = fenceMatch[1][0];
       if (fence === null) fence = marker;
@@ -238,10 +262,19 @@ function readHeadingLevels(text) {
   return levels;
 }
 
+function isShallow(root) {
+  const result = spawnSync('git', ['rev-parse', '--is-shallow-repository'], {
+    cwd: root,
+    encoding: 'utf8',
+  });
+  return result.stdout?.trim() === 'true';
+}
+
+// The commit time, not the author time: a rebased or cherry-picked change keeps its old author time.
 function lastCommitTime(root, path) {
   const result = spawnSync(
     'git',
-    ['log', '-n', '1', '--format=%at', '--', path],
+    ['log', '-n', '1', '--format=%ct', '--', path],
     {
       cwd: root,
       encoding: 'utf8',
@@ -274,12 +307,10 @@ function previousPaths(root, path) {
       '--',
       path,
     ],
-    { cwd: root, encoding: 'utf8' },
+    { cwd: root, encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER },
   );
   if (result.status !== 0)
-    fail(
-      `could not read the rename history of ${path}: ${result.stderr.trim()}`,
-    );
+    fail(`could not read the rename history of ${path}: ${gitReason(result)}`);
   // With -z, each rename is three NUL-terminated fields: the status (R<score>), the old path,
   // and the new path.
   const fields = result.stdout.split('\0').map((f) => f.replace(/^\n+/, ''));
@@ -345,6 +376,7 @@ function main() {
     fieldMismatches: [],
     headingMismatches: [],
     stale: [],
+    shallow: args.stale && isShallow(root),
   };
 
   const sourceOrphans = [...sourcePages]
@@ -460,6 +492,11 @@ function main() {
         `⚠️  ${args.target}/${s.page} may be stale: ${args.source} last committed ${s.sourceCommitted}, ${args.target} last committed ${s.targetCommitted}.`,
       );
     }
+    if (report.shallow) {
+      console.log(
+        '⚠️  This is a shallow clone, so --stale misses stale pairs; run git fetch --unshallow, then check again.',
+      );
+    }
     const stale = report.stale.length;
     if (problems > 0) {
       const staleNote = stale > 0 ? `; ${stale} may be stale` : '';
@@ -470,11 +507,16 @@ function main() {
       console.log(
         `⚠️  ${report.pairs - stale} page pair(s) at parity, ${stale} may be stale; stale pairs do not change the exit code.`,
       );
+    } else if (report.shallow) {
+      console.log(
+        `⚠️  No drift found in ${report.pairs} page pair(s), but staleness is unknown in a shallow clone.`,
+      );
     } else {
       console.log(`✅ All ${report.pairs} page pair(s) are at parity.`);
     }
   }
-  process.exit(problems > 0 ? 1 : 0);
+  // Set the code instead of calling process.exit(), which cuts off a large report in a pipe.
+  process.exitCode = problems > 0 ? 1 : 0;
 }
 
 main();
