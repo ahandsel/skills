@@ -10,6 +10,7 @@ Ensure every in-scope, non-empty, git-tracked folder has a `README.md` that accu
 
 Individual skill folders (any folder that holds a `SKILL.md`, such as `skills/<skill-name>/`), including all nested folders, must not contain README files.
 Use each skill's `SKILL.md` as its entry point and link supporting files directly from it.
+The `README.md` at the repository root is exempt, even when the root itself holds a `SKILL.md`, because it is the front page of the repository.
 When the repository keeps a shared skill catalog, such as `skills/README.md` or the root `README.md`, keep it as the one place that lists the skills.
 
 
@@ -31,6 +32,7 @@ To decide which mode is active, check the invocation and the user request.
 When the `--new` flag is present, or the user explicitly requests new READMEs, run in new-file mode; otherwise run in default mode.
 
 Removing a stray README from a skill folder is a correction to what already exists, so it belongs to default mode.
+Every removal needs the user's confirmation first, and an untracked README is never removed, because Git cannot restore it.
 New-file mode never removes a file.
 
 
@@ -44,6 +46,7 @@ In scope:
 Out of scope (skip these, do not create a README):
 
 * The repository root (`README.md` already exists and is hand-curated).
+  Never list the root `README.md` for removal, even when the root holds a `SKILL.md`.
 * Individual skill folders (any folder that holds a `SKILL.md`) and every folder beneath them, including `scripts/`, `references/`, `assets/`, and `agents/`.
   Check these only for README files that should be removed, never for missing READMEs.
 * Dot folders that hold tool configuration only: `.claude/`, `.github/`, `.vscode/`, `.aliases/`, and any nested folders inside them.
@@ -58,8 +61,8 @@ Out of scope (skip these, do not create a README):
 1. **Discovery**
    * Run `git ls-files` to list all tracked files.
    * Derive the set of folders that contain at least one tracked file (directly or in a subfolder).
-   * In default mode, list any README files inside individual skill folders or their subfolders for removal, within the requested scope.
-     Include newly added files when reviewing a skill that is not yet tracked.
+   * In default mode, list the tracked README files inside individual skill folders or their subfolders as removal candidates, within the requested scope.
+     List untracked ones (`git ls-files --others --exclude-standard`) separately, to report only.
    * Filter out the folders listed in "Out of scope" above.
 
 2. **Coverage check** (new-file mode only)
@@ -83,10 +86,14 @@ Out of scope (skip these, do not create a README):
    Before making changes, present a short plan to the user that matches the active mode, never mixing the two:
    * In default mode, list the stale READMEs - the folders and what looks out of date - plus a one-line summary count of the READMEs that are up to date.
      Do not report or mention folders that are missing a README.
-   * In default mode, also list any unnecessary skill READMEs to remove, along with the unique guidance or incoming links to preserve.
+   * In default mode, also list each tracked skill README that you propose to remove, along with the unique guidance or incoming links to preserve.
+     Say when the file may be needed where it is, such as a test fixture or a template that the skill copies.
+     List each untracked skill README as a file that the user can commit, move, or delete, and leave it in place.
    * In new-file mode, list the folders that are missing a README.
      Do not report stale READMEs.
 
+   Always ask the user to confirm before you remove a README, even when it is the only change, and name each file in the question.
+   A request to maintain or update READMEs is not a confirmation.
    Ask the user to confirm before writing or editing files when more than a few changes are needed.
    In new-file mode, for a single missing README in a folder the user just touched, proceed directly.
 
@@ -95,13 +102,16 @@ Out of scope (skip these, do not create a README):
      Do not edit any existing file in this mode, including an index README that lists folders; the default mode updates it.
    * In default mode, edit only the parts of each stale README that are out of date.
      Do not rewrite the whole file when a targeted edit is enough, and do not create new README files in this mode.
-   * In default mode, remove each README found inside an individual skill folder, after moving any useful instructions into that skill's `SKILL.md` or an appropriate supporting reference and updating the incoming links.
+   * In default mode, remove only the tracked skill READMEs that the user confirmed in step 4.
+     First move any useful instructions into that skill's `SKILL.md` or an appropriate supporting reference, and update the incoming links.
+     When the README has uncommitted changes (`git status --short -- <path>`), tell the user and leave it in place, because Git cannot restore them.
    * In default mode, also update any index files that link to the affected folder, for example the skill catalog when a skill was added, or `scripts/README.md` when a script was added.
 
 6. **Verify**
    * Re-read every README that was created or edited.
    * Confirm that every file and subfolder reference resolves to a real path.
-   * Confirm that no README files remain inside the reviewed skill folders, and that the shared skill catalog, if the repository has one, still exists.
+   * Confirm that the only README files left inside the reviewed skill folders are the ones that the user kept or that are untracked, and list them.
+   * Confirm that the root `README.md` and the shared skill catalog, if the repository has one, still exist.
    * Run the repository's own Markdown lint command, if it has one, to catch formatting issues.
 
 
@@ -156,8 +166,9 @@ For other in-scope folders whose contents are tightly themed, a short prose para
 ## Constraints
 
 * Do not create READMEs for folders listed in "Out of scope".
-* Do not retain README files inside individual skill folders or their subfolders within the requested scope.
-  This prohibition does not apply to a shared skill catalog outside the skill folders, such as `skills/README.md`.
+* Do not leave a README inside an individual skill folder or its subfolders without reporting it.
+  This rule does not apply to the root `README.md`, or to a shared skill catalog outside the skill folders, such as `skills/README.md`.
+* Never remove a README without the user's confirmation, and never remove an untracked README or the root `README.md`.
 * Do not rewrite a README that is already accurate just to change its style.
 * Do not invent descriptions for files that have not been read; open the file first.
 * Do not add a table of contents to a README that is short enough to scan at a glance.
