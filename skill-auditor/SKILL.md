@@ -21,9 +21,10 @@ The audit covers four angles:
 
 Take one of these from the request:
 
-* A commit, such as `HEAD` or a SHA.
+* A commit, such as `HEAD` or a SHA, that is `HEAD` or an ancestor of it.
 * A range, such as `main..HEAD` for the current branch.
   The inspector diffs a two-dot range from the merge base, the same as `main...HEAD`, so it lists only what the branch changed.
+  A range must end at `HEAD`.
 * One or more skill folders.
 * Nothing, which means the uncommitted changes in the working tree.
 
@@ -31,6 +32,8 @@ The user may also give how the skill is used, example requests that should trigg
 Use them in tasks 3 and 4 when given, and do not ask for them otherwise.
 
 Audit the final state of each file on disk, not only the diff.
+For a branch that is not checked out, the inspector stops with exit `2` and names the ref to check out.
+Ask the user before you switch branches, or check the branch out in a separate worktree.
 
 
 ## Repository rules come first
@@ -67,7 +70,7 @@ Exit codes:
 
 * `0` - no warnings or failures.
 * `1` - at least one warning or failure.
-* `2` - usage or configuration error.
+* `2` - usage or configuration error, including a range that does not end at `HEAD`.
 
 
 ## Workflow
@@ -148,6 +151,7 @@ Finds the skills in a change set and runs the deterministic checks:
 * A deleted skill has no remaining references in tracked files.
 
 A two-dot `--range a..b` is diffed from the merge base, as `a...b`, so a skill added only on `a` is not reported as deleted.
+The checks read the files on disk, so a range must end at `HEAD`, and a `--commit` must be `HEAD` or an ancestor of it.
 The skill library folder is `--skills-dir`, else `skills.directory` in `.claude/settings.json`, else `skills/` when it holds skill folders, else the repository root.
 The script only reads files.
 

@@ -15,6 +15,8 @@
 // * The skill library folder is `--skills-dir`, else `skills.directory` in `.claude/settings.json`,
 //   else `skills/` when it holds skill folders, else the repository root.
 // * The checks are heuristics that surface candidates for review, not a hard gate.
+// * The checks read the files on disk. A range must therefore end at HEAD, and a commit must be HEAD
+//   or an ancestor of it; otherwise the run stops with exit 2 and names the ref to check out.
 // * A two-dot range a..b is diffed from the merge base, as a...b, so it lists what b changed since it
 //   forked from a, as git log a..b does, and a skill added only on a is not reported as deleted.
 // * A script counts as a helper, exempt from the SKILL.md mention check, only when a sibling script
@@ -35,6 +37,9 @@
 //   2 = usage or configuration error.
 //
 // Version history:
+// * v1.4 - 2026-12-17 - Exit 2 when a --range does not end at HEAD, or a --commit is not part of HEAD, instead of reporting a branch that is not checked out as clean.
+//   Read frontmatter comments, wrapped plain and quoted values, a BOM, and spaces after `---`, and count the description in Unicode code points.
+//   Report a link with a malformed percent escape instead of throwing, find changes when --repo-root is a subfolder of the checkout, and print the whole report through a pipe.
 // * v1.3 - 2026-12-08 - Warn when a script or test imports a package (a bare specifier that is not a
 //   Node.js built-in) and the skill has no package.json, raise a skill with scripts and no tests/
 //   folder from a note to a warning, count require() calls as imports, and skip the path check
@@ -96,6 +101,8 @@ function printUsage() {
       '  --range <a..b>       Inspect the skills changed in a range. A two-dot range is diffed from',
       '                       the merge base, as `git diff a...b` sees it, so it lists what b changed',
       '                       since it forked from a.',
+      '                       The checks read the files on disk, so a range must end at HEAD, and a',
+      '                       commit must be HEAD or an ancestor of it.',
       '  --skills-dir <dir>   Skill library folder, relative to the repository root.',
       '                       Default: skills.directory in .claude/settings.json, else skills/',
       '                       when it holds skill folders, else the repository root.',
@@ -112,7 +119,7 @@ function printUsage() {
       'Exit codes:',
       '  0  no warnings or failures',
       '  1  at least one warning or failure',
-      '  2  usage or configuration error',
+      '  2  usage or configuration error, such as a range that does not end at HEAD',
     ].join('\n'),
   );
 }
@@ -258,6 +265,8 @@ function splitZ(out) {
   return tokens;
 }
 
+// Every diff uses --relative, so its paths start at the repository root in use, as the paths from
+// `git ls-files` do, also when --repo-root names a subfolder of the checkout.
 // Parse `git diff --name-status -z` output. A rename yields a delete of the old path too,
 // so a renamed skill folder is reported as one deleted and one added skill.
 function parseNameStatus(out) {
@@ -282,17 +291,46 @@ function parseNameStatus(out) {
   return changes;
 }
 
+// The commit that a ref names, or null.
+function resolveCommit(repoRoot, ref) {
+  const sha = git(
+    repoRoot,
+    ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`],
+    { allowFail: true },
+  );
+  return sha ? sha.trim() : null;
+}
+
+// The checks read the files on disk, so a change set from a branch that is not checked out would be
+// checked against the wrong files, and its new skills would be missing. Stop instead.
+function requireCheckedOut(repoRoot, ref, { allowAncestor = false } = {}) {
+  const commit = resolveCommit(repoRoot, ref);
+  if (!commit) throw new ConfigError(`unknown commit: ${ref}`);
+  const head = resolveCommit(repoRoot, 'HEAD');
+  const isAncestor = () =>
+    git(repoRoot, ['merge-base', '--is-ancestor', commit, head], {
+      allowFail: true,
+    }) !== null;
+  if (commit === head || (allowAncestor && head && isAncestor())) return commit;
+  throw new ConfigError(
+    `${ref} is not checked out, and the checks read the files on disk; check out ${ref} first, then run this again`,
+  );
+}
+
+// The ref at the end of a range, or null for a single revision, which git compares with the files
+// on disk.
+function rangeEnd(range) {
+  const dots = /\.{2,3}/.exec(range);
+  if (dots) return range.slice(dots.index + dots[0].length) || 'HEAD';
+  const ofOneCommit = /^(.+)\^(?:!|-\d*)$/.exec(range);
+  return ofOneCommit ? ofOneCommit[1] : null;
+}
+
 function collectChanges(repoRoot, args) {
   if (args.commit) {
-    const sha = git(
-      repoRoot,
-      ['rev-parse', '--verify', '--quiet', `${args.commit}^{commit}`],
-      {
-        allowFail: true,
-      },
-    );
-    if (!sha) throw new ConfigError(`unknown commit: ${args.commit}`);
-    const commit = sha.trim();
+    const commit = requireCheckedOut(repoRoot, args.commit, {
+      allowAncestor: true,
+    });
     const parents = git(repoRoot, ['rev-list', '--parents', '-n', '1', commit])
       .trim()
       .split(/\s+/)
@@ -302,6 +340,7 @@ function collectChanges(repoRoot, args) {
         ? git(repoRoot, [
             'diff',
             '--name-status',
+            '--relative',
             '-z',
             '-M',
             `${commit}^`,
@@ -314,6 +353,7 @@ function collectChanges(repoRoot, args) {
             '-z',
             '--no-commit-id',
             '--name-status',
+            '--relative',
             '--root',
             commit,
           ]);
@@ -323,9 +363,12 @@ function collectChanges(repoRoot, args) {
     };
   }
   if (args.range) {
+    const end = rangeEnd(args.range);
+    if (end) requireCheckedOut(repoRoot, end);
     const diffArgs = (range) => [
       'diff',
       '--name-status',
+      '--relative',
       '-z',
       '-M',
       range,
@@ -351,7 +394,15 @@ function collectChanges(repoRoot, args) {
   });
   const changes = hasHead
     ? parseNameStatus(
-        git(repoRoot, ['diff', '--name-status', '-z', '-M', 'HEAD', '--']),
+        git(repoRoot, [
+          'diff',
+          '--name-status',
+          '--relative',
+          '-z',
+          '-M',
+          'HEAD',
+          '--',
+        ]),
       )
     : splitZ(git(repoRoot, ['ls-files', '-z', '--cached'])).map((path) => ({
         status: 'A',
@@ -452,42 +503,61 @@ function classify(files) {
   return roles;
 }
 
+// The text of a quoted scalar, without its quotes and any comment after them, or null when the
+// quote never closes.
 function unquote(value) {
-  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
-    return value.slice(1, -1).replace(/''/g, "'");
+  const single = /^'((?:[^']|'')*)'/.exec(value);
+  if (single) return single[1].replace(/''/g, "'");
+  const double = /^"((?:[^"\\]|\\.)*)"/.exec(value);
+  if (!double) return null;
+  try {
+    return JSON.parse(`"${double[1]}"`);
+  } catch {
+    return double[1].replace(/\\"/g, '"');
   }
-  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-    return value.slice(1, -1).replace(/\\"/g, '"');
-  }
-  return value;
 }
 
-// Minimal frontmatter reader for top-level scalar keys, including folded and literal blocks.
+// The value of a top-level key from the text after its colon and the indented lines below it: a
+// block scalar, or a plain or quoted scalar, which may wrap. In a plain scalar, `#` after a space
+// starts a comment.
+function readScalar(first, below) {
+  const text = below.map((line) => line.trim());
+  if (/^[>|][+\-\d]{0,2}(?:\s+#.*)?$/.test(first))
+    return text.filter(Boolean).join(' ');
+  if (/^['"]/.test(first)) {
+    const joined = [first, ...text.filter(Boolean)].join(' ');
+    return unquote(joined) ?? joined;
+  }
+  const parts = [];
+  for (const [i, line] of [first, ...text].entries()) {
+    if (i > 0 && parts.length === 0 && /^['">|]/.test(line))
+      return readScalar(line, below.slice(i));
+    const plain = line.replace(/(?:^|\s+)#.*$/, '');
+    if (plain) parts.push(plain);
+    if (parts.length > 0 && plain !== line) break;
+  }
+  return parts.join(' ');
+}
+
+const isFrontmatterFence = (line) => /^---[ \t]*$/.test(line);
+
+// Minimal frontmatter reader for top-level scalar keys, including wrapped, folded, and literal text.
 function parseFrontmatter(text) {
-  const lines = text.split(/\r?\n/);
-  if (lines[0] !== '---') return null;
-  const end = lines.indexOf('---', 1);
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  if (!isFrontmatterFence(lines[0])) return null;
+  const end = lines.findIndex((line, i) => i > 0 && isFrontmatterFence(line));
   if (end === -1) return null;
   const data = {};
   const block = lines.slice(1, end);
   for (let i = 0; i < block.length; i += 1) {
-    const match = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(block[i]);
+    const match = /^([A-Za-z][\w-]*)\s*:\s*(.*)$/.exec(block[i]);
     if (!match) continue;
-    let value = match[2].trim();
-    if (value === '' || /^[>|][+-]?$/.test(value)) {
-      const parts = [];
-      while (
-        i + 1 < block.length &&
-        (/^\s+\S/.test(block[i + 1]) || block[i + 1].trim() === '')
-      ) {
-        i += 1;
-        parts.push(block[i].trim());
-      }
-      value = parts.filter(Boolean).join(' ');
-    } else {
-      value = unquote(value);
+    const below = [];
+    while (i + 1 < block.length && /^(?:\s+\S|\s*$)/.test(block[i + 1])) {
+      i += 1;
+      below.push(block[i]);
     }
-    data[match[1]] = value;
+    data[match[1]] = readScalar(match[2].trim(), below);
   }
   return { data, bodyStart: end + 1 };
 }
@@ -536,6 +606,15 @@ function isPlaceholder(target) {
   return /[<>{}*]/.test(target);
 }
 
+// Decode the percent escapes in a link target. A malformed one, as in `100%.md`, is kept as it is.
+function decodeTarget(target) {
+  try {
+    return decodeURIComponent(target);
+  } catch {
+    return target;
+  }
+}
+
 // Check relative link targets and `<skill-dir>/...` mentions in every Markdown file of a skill.
 function checkPaths(skillDir, markdownFiles, add) {
   let checked = 0;
@@ -563,7 +642,7 @@ function checkPaths(skillDir, markdownFiles, add) {
       }
       for (const { base, target } of targets) {
         if (isExternalTarget(target) || isPlaceholder(target)) continue;
-        const cleaned = decodeURIComponent(target.replace(/[#?].*$/, ''));
+        const cleaned = decodeTarget(target.replace(/[#?].*$/, ''));
         if (!cleaned) continue;
         checked += 1;
         const abs = resolve(base, cleaned);
@@ -645,17 +724,19 @@ function inspectSkill(ctx, name, dir, changed) {
     if (!description)
       add('fail', 'description', 'frontmatter has no `description`');
     else {
-      if (description.length > MAX_DESCRIPTION) {
+      // Count code points, as the Agent Skills spec and skills-ref do, so an emoji counts once.
+      const { length } = [...description];
+      if (length > MAX_DESCRIPTION) {
         add(
           'fail',
           'description',
-          `description is ${description.length} characters (max ${MAX_DESCRIPTION})`,
+          `description is ${length} characters (max ${MAX_DESCRIPTION})`,
         );
-      } else if (description.length < MIN_DESCRIPTION) {
+      } else if (length < MIN_DESCRIPTION) {
         add(
           'warn',
           'description',
-          `description is ${description.length} characters; it may be too vague for an agent to pick this skill`,
+          `description is ${length} characters; it may be too vague for an agent to pick this skill`,
         );
       }
       if (!TRIGGER_RE.test(description)) {
@@ -664,7 +745,7 @@ function inspectSkill(ctx, name, dir, changed) {
           'description',
           'description does not say when to use the skill (no "Use when ..." trigger)',
         );
-      } else if (description.length <= MAX_DESCRIPTION) {
+      } else if (length <= MAX_DESCRIPTION) {
         add(
           'ok',
           'description',
@@ -1054,7 +1135,8 @@ function main() {
   } else {
     printReport(report);
   }
-  process.exit(report.result === 'ok' ? 0 : 1);
+  // Not process.exit(), which can cut off a large report in a pipe.
+  process.exitCode = report.result === 'ok' ? 0 : 1;
 }
 
 main();
