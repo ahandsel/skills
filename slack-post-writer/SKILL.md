@@ -102,6 +102,8 @@ Do not type Slack bold (`*text*`) into a draft, because the script reads it as M
    * An image: turn it into a link, or tell the user to attach the image to the post.
    * Raw HTML: rewrite it as plain text.
    * A reference link with no definition: find the URL, or ask the user for it.
+   * An HTML comment that is never closed: close it with `-->`, or remove it.
+     Until then, the script keeps it and the text after it.
    * An escaped formatting character: put the text in inline code, or reword it, so Slack does not read the character as formatting.
 5. **Return two sections, in this order:**
    1. **Edited file** - the full Slack-ready text in one fenced code block, with no commentary inside it.
@@ -280,12 +282,18 @@ It changes formatting only, never wording:
 * Markdown backslash escapes such as `\*`, `\_`, and `\#` lose the backslash, which Slack would show.
   An escaped `*`, `_`, `~`, or backtick next to a word gets a warning, because Slack may read it as formatting.
 * Front matter and HTML comments are removed, and runs of blank lines collapse to one.
-* Fenced code, indented code, and inline code are left unchanged.
+  A comment that is never closed stays as text and gets a warning.
+* Text directly below a table gets a blank line above it, so it does not join the last bullet.
+* Emphasis and inline code that wrap over several lines are closed and opened again on each line, because Slack ends them at a line break.
+  With `--join-lines`, they stay in one piece.
+* Fenced code, indented code, and inline code are left unchanged, also in blockquotes and list items.
+  A fence can start on a list item line, such as `1. ```bash`.
   A line that starts with a code span, such as ` ```js``` is inline `, is not a code fence.
 
 Flags:
 
 * `--join-lines` joins soft-wrapped lines into one line per paragraph or list item.
+  Japanese and Chinese lines join without a space.
 * `--out <file>` writes the result to a file.
   It refuses, with exit code `2`, a path that is the input file.
 * `--json` prints `{ output, warnings, notes }` instead of plain text.
