@@ -40,7 +40,14 @@
     "yarn.lock",
     "bitbucket-pipelines.yml",
     ".gitlab-ci.yml",
-    ".travis.yml"
+    ".travis.yml",
+    "appveyor.yml",
+    ".appveyor.yml",
+    "appspec.yml",
+    "buildspec.yml",
+    "database.yml",
+    "cable.yml",
+    "storage.yml"
   ],
   "ignoreBasenamePatterns": ["^tsconfig(\\..+)?\\.json$"],
   "ignorePaths": [],

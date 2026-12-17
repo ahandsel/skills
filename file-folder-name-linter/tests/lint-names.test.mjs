@@ -8,6 +8,7 @@
 // Output:
 // * Node.js test results; nonzero when a behavior check fails.
 // Version history:
+// * v2.3 - 2026-12-17 - Cover folders that hold only ignored names, a datedFolders entry that matches nothing, the **/ glob, impossible dates, .yml files in dated folders, more .yml names that stay, a path list over 1 MB, a slow pipe, a rename target that exists, and a failed reference search.
 // * v2.2 - 2026-12-08 - Cover the reference warnings that --fix prints after a rename, the references list in the JSON fixed entries, and the tool-required .yml names that --fix never renames.
 // * v2.1 - 2026-12-08 - Cover scope normalization, a scope that matches nothing, an unknown short flag, --fix through git mv followed by a clean re-lint, and the untracked and deleted files in the file list, and fix the documented run command.
 // * v2.0 - 2026-12-02 - Generalized for use as a standalone skill: cover the default config, --config, the repo-level .file-folder-names.json, config errors, and ignorePaths, and enable the dated-folder rule through a config.
@@ -19,6 +20,7 @@ import assert from 'node:assert/strict';
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   unlinkSync,
   writeFileSync,
@@ -443,6 +445,13 @@ test('--fix never renames tool-required .yml names, even with dot paths linted',
     'bitbucket-pipelines.yml',
     '.gitlab-ci.yml',
     '.travis.yml',
+    'appveyor.yml',
+    '.appveyor.yml',
+    'appspec.yml',
+    'buildspec.yml',
+    'config/database.yml',
+    'config/cable.yml',
+    'config/storage.yml',
     'config/app.yml',
   ]);
   const config = configFile(t, { ignoreDotPaths: false });
@@ -569,4 +578,184 @@ test('--help exits 0', () => {
     result.stdout,
     /Usage: node <skill-dir>\/scripts\/lint-names\.mjs/,
   );
+});
+
+test('a badly named folder is flagged even when it holds only ignored file names', (t) => {
+  const { status, violations } = lint(
+    t,
+    [
+      'My Folder/README.md',
+      'Other_Folder/.gitkeep',
+      'Vendor_Files/README.md',
+      '.github/ISSUE_TEMPLATE/README.md',
+    ],
+    { ignorePaths: ['Vendor_Files/'] },
+  );
+  assert.deepEqual(flaggedPaths(violations), ['My Folder/', 'Other_Folder/']);
+  assert.equal(status, 1);
+});
+
+test('a datedFolders entry that matches no folder exits 2, and ./ is accepted', (t) => {
+  const root = makeRepo(t, ['notes/undated.md', 'docs/a.md']);
+  for (const folder of ['note', 'Notes', '/notes', 'notes/undated.md']) {
+    const config = configFile(t, { datedFolders: [{ folder }] });
+    const result = runLinter('--repo-root', root, '--config', config);
+    assert.equal(result.status, 2, `expected exit 2 for ${folder}`);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /^❌ datedFolders entry .* matches no folder/);
+  }
+  for (const folder of ['notes', './notes', './notes/', 'notes//']) {
+    const config = configFile(t, { datedFolders: [{ folder }] });
+    // A run that is scoped to another folder still accepts the entry.
+    const scoped = runLinter(
+      ...['--repo-root', root, '--config', config, 'docs/'],
+    );
+    assert.equal(scoped.status, 0, scoped.stderr);
+    const result = runLinter('--repo-root', root, '--json', '--config', config);
+    assert.deepEqual(
+      flaggedPaths(JSON.parse(result.stdout).violations),
+      ['notes/undated.md'],
+      `the rule is off for ${folder}`,
+    );
+  }
+});
+
+test('**/ in an ignore glob matches whole folder names only', (t) => {
+  const { violations } = lint(
+    t,
+    [
+      'Test_A.md',
+      'docs/Test_A.md',
+      'docs/deep/Test_A.md',
+      'docs/My_Test_A.md',
+      'src/one/Gen_B.md',
+      'src/Gen_B.md',
+      'src/My_Gen_B.md',
+    ],
+    { ignorePaths: ['**/Test_A.md', 'src/**/Gen_B.md'] },
+  );
+  assert.deepEqual(flaggedPaths(violations), [
+    'docs/My_Test_A.md',
+    'src/My_Gen_B.md',
+  ]);
+});
+
+test('an impossible date is flagged on files and folders', (t) => {
+  const { violations } = lint(
+    t,
+    [
+      'notes/2026-99-99-x.md',
+      'notes/2026-02-30-x.md',
+      'notes/2024-02-29-leap.md',
+      'notes/2026-13-01-topic/a.md',
+      'notes/2026-01-01-topic/2026-04-31-x.md',
+    ],
+    NOTES_CONFIG,
+  );
+  assert.deepEqual(flaggedPaths(violations), [
+    'notes/2026-01-01-topic/2026-04-31-x.md',
+    'notes/2026-02-30-x.md',
+    'notes/2026-13-01-topic/',
+    'notes/2026-99-99-x.md',
+  ]);
+});
+
+test('a .yml file in a dated folder is flagged, unless the extension list decides otherwise', (t) => {
+  const rules = (extensions) =>
+    lint(t, ['logs/2026-01-01-run.yml'], {
+      datedFolders: [{ folder: 'logs', extensions }],
+    }).violations.map((v) => v.rule);
+  assert.deepEqual(rules([]), ['yml-extension']);
+  assert.deepEqual(rules(['yaml']), ['yml-extension']);
+  assert.deepEqual(rules(['yml']), []);
+  assert.deepEqual(rules(['md']), ['dated-folder']);
+});
+
+// The untracked file is renamed with a plain rename, which would replace the other file without a warning.
+test('--fix never overwrites an existing .yaml file', (t) => {
+  const root = makeRepo(t, ['config/app.yaml'], {
+    'config/app.yaml': 'keep: true\n',
+  });
+  writeFile(root, 'config/app.yml', 'other: true\n');
+  const fix = runLinterIn(root, '--json', '--fix');
+  assert.equal(fix.status, 1);
+  assert.match(fix.stderr, /target already exists/);
+  assert.deepEqual(JSON.parse(fix.stdout).fixed, []);
+  assert.equal(
+    readFileSync(join(root, 'config/app.yaml'), 'utf8'),
+    'keep: true\n',
+  );
+  assert.equal(
+    readFileSync(join(root, 'config/app.yml'), 'utf8'),
+    'other: true\n',
+  );
+});
+
+test('--fix says when the reference search failed instead of reporting no references', (t) => {
+  const root = makeRepo(t, ['config/app.yml']);
+  const bin = tempDir(t);
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], {
+    encoding: 'utf8',
+  }).stdout.trim();
+  writeFileSync(
+    join(bin, 'git'),
+    `#!/bin/sh\nfor arg; do\n  [ "$arg" = grep ] && { echo "grep broke" >&2; exit 128; }\ndone\nexec "${realGit}" "$@"\n`,
+    { mode: 0o755 },
+  );
+  const fix = spawnSync(
+    process.execPath,
+    [script, '--repo-root', root, '--json', '--fix'],
+    {
+      encoding: 'utf8',
+      env: { ...gitEnv, PATH: `${bin}:${process.env.PATH}` },
+    },
+  );
+  assert.deepEqual(JSON.parse(fix.stdout).fixed, [
+    {
+      from: 'config/app.yml',
+      to: 'config/app.yaml',
+      references: null,
+      referenceError: 'grep broke',
+    },
+  ]);
+});
+
+test('a path list over 1 MB is read in full', (t) => {
+  const root = makeRepo(t, ['docs/Bad_Name.md']);
+  const blob = git(root, 'rev-parse', ':docs/Bad_Name.md').trim();
+  // Add the paths to the index only, because 6000 real files would be slow; the linter skips them as deleted.
+  const added = spawnSync('git', ['update-index', '--index-info'], {
+    cwd: root,
+    env: gitEnv,
+    input: Array.from(
+      { length: 6000 },
+      (_, i) => `100644 ${blob}\tdocs/${'x'.repeat(190)}-${i}.md\n`,
+    ).join(''),
+  });
+  assert.equal(added.status, 0);
+  const result = runLinterIn(root, '--json');
+  assert.equal(result.stderr, '');
+  assert.deepEqual(flaggedPaths(JSON.parse(result.stdout).violations), [
+    'docs/Bad_Name.md',
+  ]);
+});
+
+test('a large report survives a slow pipe', (t) => {
+  const root = makeRepo(t, ['docs/a.md']);
+  const count = 1000;
+  for (let i = 0; i < count; i += 1)
+    writeFile(root, `docs/Bad_${'x'.repeat(100)}_${i}.md`);
+  const piped = spawnSync(
+    'sh',
+    [
+      '-c',
+      '{ "$0" "$1" --repo-root "$2" --json; echo "exit $?" >&2; } | (sleep 1; cat)',
+      process.execPath,
+      script,
+      root,
+    ],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  );
+  assert.match(piped.stderr, /^exit 1$/m, piped.stderr);
+  assert.equal(JSON.parse(piped.stdout).violations.length, count);
 });

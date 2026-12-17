@@ -10,11 +10,15 @@
 // * Ignores standard repo docs and fixed-name tool files (README.md, AGENTS.md, LICENSE, Makefile, package.json, and so on), dotfiles, and dot-folders by default.
 // * In a dated folder, files directly in the folder need the YYYY-MM-DD- date prefix, and so do subfolders directly in it.
 //   Files deeper down do not need the prefix, but must still be kebab-case, and any date prefix there must use the full YYYY-MM-DD- form.
+//   Every date prefix must be a real calendar date.
+//   A datedFolders entry that names no folder in the repo is a configuration error, so a typo never turns the rule off.
+// * A folder is linted even when every file in it is on an ignore list by name, such as a folder that holds only a README.md.
 // * Positional paths resolve against the current folder when it is inside the repo, as git pathspecs do, and against the repo root otherwise.
 //   A path that is outside the repo, or that matches no tracked or untracked file, is a configuration error, so a typo never passes as a clean run.
 // * --fix renames a tracked .yml file with `git mv`, so the index follows the rename, and renames an untracked one on disk.
 //   After the renames, it searches tracked and unignored files with `git grep -F` for each old basename, and prints every hit as a ⚠️ line, because a rename leaves those references dangling.
-// * Fixed-name tool files that their tool reads only under the .yml name (bitbucket-pipelines.yml, .gitlab-ci.yml, and .travis.yml) are in the default ignore list, so --fix never renames them.
+// * Fixed-name tool files that their tool finds under the .yml name, such as .gitlab-ci.yml, appspec.yml, and the database.yml of Rails, are in the default ignore list, so --fix never renames them.
+//   The list cannot name every tool, so review the planned renames before you pass --fix.
 // Usage:
 //   node <skill-dir>/scripts/lint-names.mjs
 //   node <skill-dir>/scripts/lint-names.mjs notes/
@@ -25,8 +29,9 @@
 // * Human-readable report grouped by rule, then an informational list of style guides discovered in the repo for reviewer reference.
 // * With --json: { config: [...], violations: [...], fixed: [...], styleGuides: [...] } on stdout.
 //   Each fixed entry is { from, to, references: [{ path, line, text }] }; references is null, with a referenceError, when the search fails.
-// * Exit codes: 0 = clean, 1 = violations found, 2 = configuration error, including an unknown option or a path that matches nothing.
+// * Exit codes: 0 = clean, 1 = violations found, 2 = configuration error, including an unknown option, or a path or a datedFolders entry that matches nothing.
 // Version history:
+// * v2.3 - 2026-12-17 - Lint folders that hold only ignored file names; exit 2 when a datedFolders entry matches no folder, and accept a leading ./ in it; make **/ in a glob match whole folder names; reject impossible dates, and flag .yml files in dated folders; add appspec.yml, appveyor.yml, .appveyor.yml, buildspec.yml, database.yml, cable.yml, and storage.yml to the default ignore list; list repositories with more than 1 MB of paths; let a large report drain before the process ends.
 // * v2.2 - 2026-12-08 - After --fix renames, print every remaining reference to each old basename as a ⚠️ line (and add it to the JSON fixed entries), and add bitbucket-pipelines.yml, .gitlab-ci.yml, and .travis.yml to the default ignore list so --fix never renames them.
 // * v2.1 - 2026-12-08 - Resolve positional paths against the current folder, strip a leading ./, and exit 2 when a path matches no file or an option is unknown, including a short one such as -x.
 //   Rename tracked files with `git mv` in --fix, skip tracked files deleted on disk, and lint untracked files that .gitignore does not exclude, so the re-lint after --fix sees the new names.
@@ -46,7 +51,7 @@ import {
   renameSync,
   statSync,
 } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_CONFIG_PATH = fileURLToPath(
@@ -54,6 +59,9 @@ const DEFAULT_CONFIG_PATH = fileURLToPath(
 );
 const REPO_CONFIG_NAME = '.file-folder-names.json';
 const IGNORE_FILE_NAME = '.namelintignore';
+
+// Node.js stops a child process at 1 MB of output by default, which the path list of a large repo can exceed.
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 
 const KEBAB_RE = /^[a-z0-9][a-z0-9-]*$/;
 const KEBAB_EXPECTED =
@@ -109,7 +117,8 @@ The linter checks tracked files and untracked files that .gitignore does not exc
 Exit codes:
   0  no violations
   1  one or more violations
-  2  configuration error, an unknown option, or a path that matches no file`);
+  2  configuration error, an unknown option, or a path or a datedFolders
+     entry that matches nothing`);
 }
 
 function usageError(message) {
@@ -276,7 +285,7 @@ function loadConfig(repoRoot, explicitPath) {
   const merged = { ...defaults, ...override };
   delete merged.$comment;
   merged.datedFolders = merged.datedFolders.map((entry) => ({
-    folder: entry.folder.replace(/\/+$/, ''),
+    folder: posix.normalize(entry.folder).replace(/\/+$/, ''),
     extensions: (entry.extensions ?? []).map((ext) => ext.toLowerCase()),
   }));
   return { config: merged, sources };
@@ -285,11 +294,11 @@ function loadConfig(repoRoot, explicitPath) {
 function gitLsFiles(repoRoot, args) {
   const result = spawnSync('git', ['-C', repoRoot, 'ls-files', '-z', ...args], {
     encoding: 'buffer',
+    maxBuffer: GIT_MAX_BUFFER,
   });
   if (result.status !== 0) {
-    throw new ConfigError(
-      `git ls-files failed: ${result.stderr.toString('utf8').trim()}`,
-    );
+    const reason = result.error?.message ?? result.stderr.toString('utf8');
+    throw new ConfigError(`git ls-files failed: ${reason.trim()}`);
   }
   return result.stdout
     .toString('utf8')
@@ -352,10 +361,13 @@ function globToRegex(glob) {
   while (i < pattern.length) {
     const c = pattern[i];
     if (c === '*') {
-      if (pattern[i + 1] === '*') {
+      if (pattern.startsWith('**/', i) && (i === 0 || pattern[i - 1] === '/')) {
+        // Any number of whole folders, so **/test.md matches docs/test.md but not docs/My_test.md.
+        regex += '(?:.*/)?';
+        i += 3;
+      } else if (pattern[i + 1] === '*') {
         regex += '.*';
         i += 2;
-        if (pattern[i] === '/') i += 1;
       } else {
         regex += '[^/]*';
         i += 1;
@@ -469,6 +481,18 @@ function collectFolders(files) {
   return [...folders].sort();
 }
 
+// A datedFolders entry that names no folder is almost always a typo, and it would turn the rule off without a sign.
+function checkDatedFoldersMatch(datedFolders, files) {
+  const folders = new Set(collectFolders(files));
+  for (const { folder } of datedFolders) {
+    if (!folders.has(folder)) {
+      throw new ConfigError(
+        `datedFolders entry "${folder}" matches no folder with a tracked or untracked file; check the spelling and the letter case, or remove the entry`,
+      );
+    }
+  }
+}
+
 // Return the dated-folder entry that contains the path, and the path relative to that folder.
 function findDatedFolder(path, datedFolders) {
   for (const entry of datedFolders) {
@@ -492,8 +516,16 @@ function extensionHint(entry) {
     : '<ext>';
 }
 
-function checkDatedFile(path, entry, rest) {
-  const base = baseName(path);
+// False when a name starts with a full date prefix that is not a calendar date, such as 2026-99-99- or 2026-02-30-.
+function hasPossibleDate(name) {
+  if (!DATE_PREFIX_RE.test(name)) return true;
+  const [year, month, day] = name.split('-', 3).map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+// `base` is the name to check, which differs from the name in `path` when --fix would change the extension.
+function checkDatedFile(path, base, entry, rest) {
   const inSubfolder = rest.includes('/');
   const ext = extensionPart(entry);
   let valid;
@@ -509,23 +541,33 @@ function checkDatedFile(path, entry, rest) {
     ).test(base);
     expected = `YYYY-MM-DD-<kebab-name>.${extensionHint(entry)}`;
   }
-  if (valid) return [];
+  if (valid && hasPossibleDate(base)) return [];
   return [{ rule: 'dated-folder', path, folder: entry.folder + '/', expected }];
 }
 
 function checkFile(path, config) {
   const dated = findDatedFolder(path, config.datedFolders);
-  if (dated) return checkDatedFile(path, dated.entry, dated.rest);
-
   const findings = [];
   const base = baseName(path);
-  if (config.yamlExtension && base.toLowerCase().endsWith('.yml')) {
+  // The extension list of a dated folder decides first: it can allow .yml on purpose, or allow no YAML file at all.
+  const extensions = dated?.entry.extensions ?? [];
+  const wantsYaml =
+    extensions.length === 0 ||
+    (extensions.includes('yaml') && !extensions.includes('yml'));
+  const isYml =
+    config.yamlExtension && wantsYaml && base.toLowerCase().endsWith('.yml');
+  if (isYml) {
     findings.push({
       rule: 'yml-extension',
       path,
       expected: path.slice(0, -4) + '.yaml',
       autoFixable: true,
     });
+  }
+  if (dated) {
+    const name = isYml ? base.slice(0, -4) + '.yaml' : base;
+    findings.push(...checkDatedFile(path, name, dated.entry, dated.rest));
+    return findings;
   }
   if (config.kebabCase) {
     const stem = base.includes('.') ? base.slice(0, base.indexOf('.')) : base;
@@ -547,7 +589,8 @@ function checkFolder(folder, config) {
   // A folder directly in a dated folder needs the date prefix, and the date pattern already requires kebab-case.
   const dated = findDatedFolder(folder, config.datedFolders);
   if (dated && !dated.rest.includes('/')) {
-    if (DATED_FOLDER_NAME_RE.test(segment)) return [];
+    if (DATED_FOLDER_NAME_RE.test(segment) && hasPossibleDate(segment))
+      return [];
     return [
       {
         rule: 'dated-folder',
@@ -683,7 +726,7 @@ function findReferences(repoRoot, name) {
       name,
       '--',
     ],
-    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+    { encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER },
   );
   if (result.status === 1) return { references: [] };
   if (result.status !== 0) {
@@ -762,6 +805,7 @@ function main() {
     ({ files, tracked } = listFiles(repoRoot));
     const scopes = normalizeScopes(args.scope, repoRoot);
     checkScopesMatch(scopes, files);
+    checkDatedFoldersMatch(config.datedFolders, files);
     scope = scopes.map((s) => s.rel);
     userIgnore = [...config.ignorePaths, ...readIgnoreFile(repoRoot)];
   } catch (err) {
@@ -775,14 +819,13 @@ function main() {
   const defaultIgnore = buildDefaultIgnores(config);
   const matchesUserIgnore = buildIgnoreMatcher(userIgnore);
 
-  const inScopeFiles = files.filter((path) => {
-    if (!inScope(path, scope)) return false;
-    if (defaultIgnore.file(path)) return false;
-    if (matchesUserIgnore(path)) return false;
-    return true;
-  });
+  const candidates = files.filter(
+    (path) => inScope(path, scope) && !matchesUserIgnore(path),
+  );
+  const inScopeFiles = candidates.filter((path) => !defaultIgnore.file(path));
 
-  const folders = collectFolders(inScopeFiles).filter((folder) => {
+  // Collect the folders before the default ignores, because a README.md with an allowed name can still sit in a badly named folder.
+  const folders = collectFolders(candidates).filter((folder) => {
     if (!inScope(folder, scope)) return false;
     if (defaultIgnore.folder(folder)) return false;
     if (matchesUserIgnore(folder) || matchesUserIgnore(folder + '/'))
@@ -818,7 +861,8 @@ function main() {
     printHumanReport(violations, styleGuides, fixed, sources);
   }
 
-  process.exit(violations.length === 0 ? 0 : 1);
+  // Set the code instead of calling process.exit(), which cuts off a large report in a pipe.
+  process.exitCode = violations.length === 0 ? 0 : 1;
 }
 
 main();
