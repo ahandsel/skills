@@ -126,7 +126,7 @@ Runs the mechanical checks on every copy table in a Markdown or CSV file and pri
 node <skill-dir>/scripts/check-copy.mjs <file> [--json] [--key-pattern <regex>] [--no-key-check] [--errors-only] [--format md|csv]
 ```
 
-* **Errors (❌):** an empty copy or key cell, a key used with different copy, a key that fails the key pattern, curly quotes, an en or em dash, the arrow character, a contraction, a double space, a leading or trailing space in a CSV cell, and a row whose cell count does not match the header.
+* **Errors (❌):** an empty copy or key cell, a key used with different copy in one table or in two tables of the file, a key that fails the key pattern, curly quotes, an en or em dash, the arrow character, a contraction, a double space, a leading or trailing space in a CSV cell, and a row whose cell count does not match the header.
 * **Warnings (⚠️):** a key reused with the same copy, a key that carries a `TODO:` marker, copy that may be Title Case, and context that is empty or only a UI path.
 * Tables under a heading that starts with `Skipped` are listed with an ℹ️ line (and under `skippedTables` in `--json`) and are not checked.
 * The default key pattern is lowerCamelCase sections separated by `_`, with an optional `.one`, `.other`, or `.zero` suffix; `--key-pattern` replaces it and must match the whole key.

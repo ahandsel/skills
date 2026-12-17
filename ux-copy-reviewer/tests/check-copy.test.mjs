@@ -8,6 +8,8 @@
 // Output:
 // * node:test results; each test writes its fixtures to a temporary folder that is removed afterward.
 // Version history:
+// * v1.3 - 2026-12-17 - Add tests for one key in two tables, the cell count, more contractions, CR
+//   line endings, and a slow pipe.
 // * v1.2 - 2026-12-08 - Add tests for Skipped tables; replace the fixture strings with invented
 //   profile form examples.
 // * v1.1 - 2026-12-08 - Add tests for an unreadable file, a folder, and --no-key-check on raw layer names.
@@ -407,4 +409,142 @@ test('--help prints usage and exits 0', () => {
   });
   assert.equal(result.status, 0);
   assert.match(result.stdout, /Usage: node check-copy\.mjs/);
+});
+
+test('one key with different copy in two tables is an error, and the same copy is not', () => {
+  const file = fixture(
+    '.md',
+    [
+      '## Frame one',
+      '',
+      '| English | Key | Description |',
+      '| --- | --- | --- |',
+      '| Close | form_close | Button label. |',
+      '| Save | form_save | Button label. |',
+      '',
+      '## Frame two',
+      '',
+      '| English | Key | Description |',
+      '| --- | --- | --- |',
+      '| Dismiss | form_close | Button label. |',
+      '| Save | form_save | Button label. |',
+      '',
+      '## Skipped (hidden)',
+      '',
+      '| English | Key | Description |',
+      '| --- | --- | --- |',
+      '| Save it | form_save | Button label. |',
+      '',
+    ].join('\n'),
+  );
+  const { status, result } = check(file);
+  assert.equal(status, 1);
+  assert.deepEqual(checksFor(result), ['5:duplicate-key', '12:duplicate-key']);
+  const [finding] = result.tables[0].findings;
+  assert.equal(finding.severity, 'error');
+  assert.match(finding.message, /more than one table \(lines 5, 12\)/);
+  assert.ok(!('keys' in result.tables[0]));
+});
+
+test('a row whose cell count differs from the header is an error', () => {
+  const file = fixture(
+    '.csv',
+    [
+      'key_name,en,comment',
+      'form_save,Save,Button label.',
+      'form_hello,Hello, you,Greeting.',
+      'form_close,Close',
+      '',
+    ].join('\n'),
+  );
+  const { status, result } = check(file);
+  assert.equal(status, 1);
+  const found = result.tables[0].findings.filter(
+    (f) => f.check === 'column-count',
+  );
+  assert.deepEqual(
+    found.map((f) => `${f.line}:${f.severity}:${f.message}`),
+    [
+      '3:error:row has 4 cells but the header has 3',
+      '4:error:row has 2 cells but the header has 3',
+    ],
+  );
+});
+
+test('less common contractions are found, and possessives are not', () => {
+  const words = [
+    "should've",
+    "could've",
+    "would've",
+    "he'll",
+    "she'd",
+    "that'll",
+    "there'll",
+    "who'd",
+    'who’ll',
+    "where's",
+  ];
+  const file = fixture(
+    '.csv',
+    [
+      'key_name,en',
+      ...words.map((word, i) => `row_item${i},The word is ${word} here.`),
+      "row_owner,The owner's files and the users' folders.",
+      '',
+    ].join('\n'),
+  );
+  const { result } = check(file);
+  assert.deepEqual(
+    result.tables[0].findings
+      .filter((f) => f.check === 'contraction')
+      .map((f) => f.line),
+    words.map((_, i) => i + 2),
+  );
+});
+
+test('CR-only and CRLF files are read like LF files', () => {
+  const csv = [
+    'key_name,en',
+    'form_body,"Line one\nline two"',
+    "form_save,Don't save",
+    '',
+  ].join('\n');
+  const md = [
+    '| English | Key |',
+    '| --- | --- |',
+    "| Don't save | form_save |",
+    '',
+  ].join('\n');
+  for (const [ext, text] of [
+    ['.csv', csv],
+    ['.md', md],
+  ]) {
+    const expected = check(fixture(ext, text)).result.tables;
+    assert.equal(expected[0].findings.length, 1);
+    for (const ending of ['\r', '\r\n']) {
+      const file = fixture(ext, text.replaceAll('\n', ending));
+      const { status, result } = check(file);
+      assert.equal(status, 1, `${ext} with ${JSON.stringify(ending)}`);
+      assert.deepEqual(result.tables, expected);
+    }
+  }
+});
+
+test('a large report survives a slow pipe', () => {
+  const count = 2000;
+  const rows = Array.from({ length: count }, (_, i) => `row_item${i},`);
+  const file = fixture('.csv', ['key_name,en', ...rows, ''].join('\n'));
+  const piped = spawnSync(
+    'sh',
+    [
+      '-c',
+      '{ "$0" "$1" "$2" --json; echo "exit $?" >&2; } | (sleep 1; cat)',
+      process.execPath,
+      CHECKER,
+      file,
+    ],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  );
+  assert.match(piped.stderr, /^exit 1$/m, piped.stderr);
+  assert.equal(JSON.parse(piped.stdout).tables[0].findings.length, count);
 });
