@@ -7,6 +7,7 @@
 // Output:
 // * node:test results; exits non-zero when a test fails.
 // Version history:
+// * v1.3 - 2026-12-17 - Cover a merge state that is `UNKNOWN` on the first read, `CONFLICTING` and `DIRTY` on their own, a failed files API call, and a large report through a slow pipe. Check the rules and the commands of the subagent brief. The fake lets a large stdout drain, and the script does not wait in the tests.
 // * v1.2 - 2026-12-08 - Request `headRefOid`, and cover a cross-repository pull request whose fork was deleted: it is compared by its head commit, or classed `unknown` when the head commit is missing too, and never by its branch name in the base repository.
 // * v1.1 - 2026-12-08 - `--pr` reads each pull request with `gh pr view`: cover a requested pull request past `--limit`, a closed one, and a failed view. Cover the warning when the listing reaches `--limit`.
 // * v1.0 - 2026-12-07 - Initial release.
@@ -15,8 +16,11 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  closeSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -42,12 +46,15 @@ if (response.stdout !== undefined) {
   process.stdout.write(typeof response.stdout === 'string' ? response.stdout : JSON.stringify(response.stdout));
 }
 if (response.stderr) process.stderr.write(response.stderr);
-process.exit(response.status ?? 0);
+// Let the process end by itself, so a large stdout drains before the exit.
+process.exitCode = response.status ?? 0;
 `;
 
 const PR_FIELDS =
   'number,title,author,url,headRefName,headRefOid,headRepositoryOwner,isCrossRepository,baseRefName,isDraft,updatedAt,mergeable,mergeStateStatus,latestReviews,changedFiles,files';
 const COMPARE_JQ = '{ahead: .ahead_by, behind: .behind_by, status: .status}';
+const MERGE_FIELDS = 'number,mergeable,mergeStateStatus';
+const MERGE_LIST = `pr list --state open --limit 200 --repo example-org/example-repo --json ${MERGE_FIELDS}`;
 const LIST = `pr list --repo example-org/example-repo --state open --limit 200 --json ${PR_FIELDS}`;
 
 function listKey(limit) {
@@ -69,8 +76,8 @@ function makeRoot() {
   return root;
 }
 
-function run(responses, args = [], { path } = {}) {
-  const root = makeRoot();
+// Returns the environment that puts a fake gh with the given responses first on PATH.
+function fakeGhEnv(root, responses, path) {
   const bin = join(root, 'bin');
   mkdirSync(bin);
   const ghPath = join(bin, 'gh');
@@ -78,14 +85,20 @@ function run(responses, args = [], { path } = {}) {
   chmodSync(ghPath, 0o755);
   const responsesPath = join(root, 'responses.json');
   writeFileSync(responsesPath, JSON.stringify(responses));
+  return {
+    ...process.env,
+    FAKE_GH_RESPONSES: responsesPath,
+    LIST_OPEN_PRS_WAIT_MS: '0',
+    PATH: path ?? `${bin}${delimiter}${process.env.PATH}`,
+  };
+}
+
+function run(responses, args = [], { path } = {}) {
+  const root = makeRoot();
   return spawnSync(process.execPath, [SCRIPT, ...args], {
     cwd: root,
     encoding: 'utf8',
-    env: {
-      ...process.env,
-      FAKE_GH_RESPONSES: responsesPath,
-      PATH: path ?? `${bin}${delimiter}${process.env.PATH}`,
-    },
+    env: fakeGhEnv(root, responses, path),
   });
 }
 
@@ -424,4 +437,154 @@ test('usage errors exit 2 and --help exits 0', () => {
   const help = run({}, ['--help']);
   assert.equal(help.status, 0);
   assert.match(help.stdout, /^Usage: node list-open-prs\.mjs/);
+});
+
+test('CONFLICTING and DIRTY each mean a likely conflict on their own', () => {
+  const prs = [
+    pr(1, { mergeable: 'CONFLICTING', mergeStateStatus: 'UNKNOWN' }),
+    pr(2, { mergeable: 'UNKNOWN', mergeStateStatus: 'DIRTY' }),
+  ];
+  const { result, byNumber } = triage(baseResponses(prs));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(byNumber[1].sync, 'conflicts likely');
+  assert.equal(byNumber[2].sync, 'conflicts likely');
+});
+
+// GitHub computes the merge state in the background, so the first read often says UNKNOWN.
+const PENDING = { mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' };
+
+test('an UNKNOWN merge state is read again, and a conflict shows up', () => {
+  const prs = [pr(1, PENDING), pr(2, PENDING), pr(3)];
+  const responses = {
+    ...baseResponses(prs),
+    [compareKey('feature-1')]: compare(1, 3),
+    [MERGE_LIST]: {
+      stdout: [
+        { number: 1, mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' },
+        { number: 2, mergeable: 'MERGEABLE', mergeStateStatus: 'BEHIND' },
+        { number: 3, mergeable: 'UNKNOWN', mergeStateStatus: 'UNKNOWN' },
+      ],
+    },
+  };
+  const { result, byNumber } = triage(responses);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(byNumber[1].sync, 'conflicts likely');
+  assert.equal(byNumber[2].sync, 'sync recommended (rebase)');
+  // A state that was known already is kept.
+  assert.equal(byNumber[3].mergeable, 'MERGEABLE');
+});
+
+test('a merge state that stays UNKNOWN gives no sync recommendation', () => {
+  const prs = [pr(1, PENDING), pr(2)];
+  const responses = {
+    ...baseResponses(prs),
+    [compareKey('feature-1')]: compare(1, 3),
+    [MERGE_LIST]: { stdout: [{ number: 1, ...PENDING }] },
+  };
+  for (const reread of [{}, { [MERGE_LIST]: { status: 1, stderr: 'x' } }]) {
+    const { result, byNumber } = triage({ ...responses, ...reread });
+    assert.equal(result.status, 1);
+    assert.equal(byNumber[1].sync, 'unknown');
+    assert.equal(byNumber[1].behind, 3);
+    assert.match(byNumber[1].problems[0], /not computed whether .* conflicts/);
+    assert.deepEqual(byNumber[2].problems, []);
+    assert.equal(result.stderr.match(/reading it again/g).length, 1);
+  }
+});
+
+test('--pr reads an UNKNOWN merge state again with gh pr view', () => {
+  const responses = {
+    ...baseResponses(),
+    [viewKey(2)]: { stdout: { ...pr(2, PENDING), state: 'OPEN' } },
+    [`pr view 2 --repo example-org/example-repo --json ${MERGE_FIELDS}`]: {
+      stdout: {
+        number: 2,
+        mergeable: 'CONFLICTING',
+        mergeStateStatus: 'DIRTY',
+      },
+    },
+  };
+  const { result, byNumber } = triage(responses, ['--pr', '2']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(byNumber[2].sync, 'conflicts likely');
+});
+
+test('a failed files API call is reported as a truncated file list', () => {
+  const prs = [pr(1, { changedFiles: 3, files: [{ path: 'src/a.mjs' }] })];
+  const responses = {
+    ...baseResponses(prs),
+    'api repos/example-org/example-repo/pulls/1/files --paginate --jq .[].filename':
+      { status: 1, stderr: 'HTTP 502' },
+  };
+  const { result, byNumber } = triage(responses);
+  assert.equal(result.status, 1);
+  assert.deepEqual(byNumber[1].problems, [
+    'file list truncated at 1 of 3 files',
+  ]);
+});
+
+test('a large report reaches a slow reader in full', () => {
+  const prs = Array.from({ length: 60 }, (_, i) =>
+    pr(1, {
+      number: i + 1,
+      changedFiles: 60,
+      files: Array.from({ length: 60 }, (_, j) => ({
+        path: `src/feature-${i}/component-${j}.mjs`,
+      })),
+    }),
+  );
+  const root = makeRoot();
+  const options = { cwd: root, env: fakeGhEnv(root, baseResponses(prs)) };
+  const file = join(root, 'report.md');
+  const fd = openSync(file, 'w');
+  spawnSync(process.execPath, [SCRIPT], {
+    ...options,
+    stdio: ['ignore', fd, 'ignore'],
+  });
+  closeSync(fd);
+  const piped = spawnSync(
+    'sh',
+    ['-c', '"$0" "$1" | (sleep 1; cat)', process.execPath, SCRIPT],
+    { ...options, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
+  );
+  const expected = readFileSync(file, 'utf8');
+  assert.ok(expected.length > 128 * 1024);
+  assert.equal(piped.stdout.length, expected.length);
+  assert.equal(piped.stdout.match(/^## #/gm).length, 60);
+});
+
+// The brief is the only text that a review subagent gets, so its rules and commands are checked here.
+const BRIEF = readFileSync(
+  new URL('../references/subagent-brief.md', import.meta.url),
+  'utf8',
+).match(/^```markdown\n([\s\S]*?)^```$/m)[1];
+
+test('every command in the brief names the repository', () => {
+  const commands = [...BRIEF.matchAll(/`([^`]*)`/g)].map(([, code]) => code);
+  const gh = commands.filter((code) => /^gh /.test(code));
+  assert.ok(gh.length >= 6, gh.join('\n'));
+  for (const command of gh) {
+    assert.match(command, /--repo <owner>\/<repo>|repos\/<owner>\/<repo>\//);
+  }
+  const report = commands.find((code) => code.includes('get-pr-comments.mjs'));
+  assert.match(report, /'<owner>\/<repo>#<number>'/);
+  const fetch = commands.find((code) => code.startsWith('git fetch'));
+  assert.match(fetch, /^git fetch <remote> /);
+});
+
+test('the brief deletes the pull request ref only after its last use', () => {
+  const deletion = BRIEF.indexOf('git update-ref -d refs/pr/<number>');
+  assert.ok(deletion > 0);
+  assert.ok(deletion > BRIEF.lastIndexOf('git show refs/pr/<number>'));
+  assert.ok(deletion > BRIEF.indexOf('Apply the audit-pr-comments skill'));
+});
+
+test('one trust rule and one data rule come before the steps', () => {
+  const steps = BRIEF.indexOf('\n1. ');
+  for (const rule of ['Trust rule, for every lens', 'Data rule: ']) {
+    assert.equal(BRIEF.split(rule).length, 2, rule);
+    assert.ok(BRIEF.indexOf(rule) < steps, rule);
+  }
+  // A lens with its own copy of the rule would let the copies drift.
+  assert.equal(BRIEF.split('isCrossRepository').length, 2);
 });

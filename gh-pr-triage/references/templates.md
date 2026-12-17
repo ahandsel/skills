@@ -22,7 +22,7 @@ Each subagent writes its review to `<notes-folder>/<date>-pr-<number>-review.md`
 * Ahead of the base: <n> commits
 * Behind the base: <n> commits
 * Merge state: <mergeable / mergeStateStatus>
-* Recommendation: <up to date | sync recommended (rebase) | sync recommended (merge) | conflicts likely>
+* Recommendation: <up to date | sync recommended (rebase) | sync recommended (merge) | conflicts likely | unknown>
 
 ## Change summary
 
