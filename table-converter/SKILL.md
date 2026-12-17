@@ -48,11 +48,13 @@ pbpaste | node <skill-dir>/scripts/convert-table.mjs csv-to-md
 
 Options:
 
-* `--table <n>` picks the nth Markdown table, counting from 1 and skipping fenced code blocks (`md-to-csv` and `md-to-list`).
+* `--table <n>` picks the nth Markdown table, counting from 1 and skipping code blocks and HTML comments (`md-to-csv` and `md-to-list`).
 * `--columns "<spec>"` selects, reorders, and renames columns (`csv-to-md` and `md-to-csv`).
   Each comma-separated entry is `Source=target`, or a bare `Source` that keeps its header.
   Source names match exactly first, then without regard to case.
 * `--out <file>` writes the result to a file instead of stdout.
+  It cannot be the input file, because the result would replace the whole document; only `lint-csv` accepts that, where it equals `--write`.
+  `lint-csv --out` writes the file even when the input is already clean.
 * `--write` edits the input file in place (`md-to-list` and `lint-csv`).
   `md-to-list --write` replaces only the chosen table and keeps the rest of the file byte for byte, including a byte order mark and its line endings.
   When a non-blank line follows the table, it also adds one blank line after the list, so that line never joins the last bullet.
@@ -67,8 +69,8 @@ Status lines go to stderr with ✅, ℹ️, ⚠️, and ❌, so stdout holds onl
 Exit codes:
 
 * `0` - success, or `lint-csv` found nothing to fix.
-* `1` - findings: `lint-csv` would change the file or found rows to fix by hand, or a table has rows with more cells than its header.
-* `2` - usage or input error, such as a missing file, a folder as input, invalid UTF-8, no table in the file, an unknown `--columns` name, or an `--out` folder that does not exist.
+* `1` - findings: `lint-csv` would change the file or found rows to fix by hand, a table has rows with more cells than its header, or a CSV file uses semicolons or tabs instead of commas.
+* `2` - usage or input error, such as a missing file, a folder as input, invalid UTF-8, no table in the file, an unknown `--columns` name, an `--out` folder that does not exist, or an `--out` file that is the input file.
 
 
 ## Workflow
@@ -82,10 +84,15 @@ Exit codes:
    * `lint-csv` never guesses a repair for a row with the wrong number of fields, because it cannot tell which comma was meant as text.
      Read each named row, decide which value needs quotes, fix it, and run `lint-csv` again.
      Until every row problem is fixed, `lint-csv --write` leaves the file unchanged.
+   * An error that names a semicolon or a tab as the delimiter means that the file is not comma-separated, which is common in exports from European locales.
+     Ask the user to export it again with commas.
+     If the file really has one column, and its header contains that character, put the header in double quotes.
    * An ℹ️ note that names lines read as table rows means text sits directly below a table, with no blank line, so GFM shows it as a row.
      Ask the user whether that text belongs in the table, and add a blank line before it if it does not.
    * A ⚠️ warning from `csv-to-md` about trimmed spaces names each cell, by row and column, whose leading or trailing spaces a Markdown table cannot keep.
      Tell the user, because those spaces do not survive the conversion.
+   * A ⚠️ warning from `csv-to-md` about a literal `<br>` or a line break inside inline code names each cell that `md-to-csv` would not turn back into the same value.
+     Tell the user, and keep the CSV file as the source.
 4. **Return the result.**
    When the user asked for only the table, list, or CSV, return the output with no commentary.
    Otherwise, add one line on anything the script reported, such as escaped pipes or applied fixes.
@@ -103,17 +110,18 @@ The script applies these rules, so you do not need to apply them by hand.
   These are the only text changes, and the script reports each kind.
 * `md-to-csv` reverses the first two changes: `\|` becomes `|`, and `<br>` becomes a line break inside a quoted value.
   A `<br>` inside an inline code span, such as `` `<br>` ``, stays as text, because Markdown shows it as text there.
-  It trims the padding around each Markdown cell, because padding is layout, not content.
+  It trims the spaces and tabs around each Markdown cell, because padding is layout, not content.
+  A full-width space or a no-break space is content, so it stays.
 * CSV output follows RFC 4180, with comma delimiters and UTF-8.
   A value is quoted only when it contains a comma, a double quote, or a line break, or when it starts or ends with a space, and embedded double quotes are doubled.
 * `md-to-list` writes one top-level bullet per row and nests the remaining cells two spaces deeper:
   * With a header row, each bullet reads `* <Header>: <Cell>`.
   * Without one (a table whose header cells are all empty, or with `--no-header`), each bullet reads `* <Cell>`.
-  * Cell text, including `\|` escapes and `<br>` tags, is copied as written.
+  * Cell text, including `\|` escapes and `<br>` tags, is copied as written, except that `\|` inside inline code becomes `|`, because code outside a table would show the backslash.
 * Tables end where GFM ends them: at a blank line, or at a line that starts another block, such as a heading, a quote, a list item, or a code fence.
   A line of plain text directly below a table, with no blank line, is a table row, as GFM renders it.
-* A table inside a fenced code block is never read.
-  A fence opens with at most 3 spaces of indent, or at most 3 past the content column of the list item that holds it, as in CommonMark.
+* A table inside a code block or an HTML block, such as a comment, is never read.
+  A fence opens with at most 3 spaces of indent, or at most 3 past the content column of the list item that holds it, as in CommonMark, and it can start on the list item line, such as `1. ```bash`.
   A line that starts with a code span, such as ` ```js``` is inline `, does not open a fence.
 * `lint-csv` makes these fixes:
   * Removes a UTF-8 byte order mark and blank lines at the end of the file.
@@ -125,6 +133,7 @@ The script applies these rules, so you do not need to apply them by hand.
 * `lint-csv` reports these for a manual fix:
   * Rows with a different number of fields than the header, and blank rows, as errors.
   * Unclosed quoted values, as errors.
+  * A semicolon or tab delimiter, as an error.
   * Empty or repeated header names, as warnings.
 
 [references/conversion-examples.md][examples] shows each command's input and output side by side.

@@ -22,6 +22,7 @@ Output:
 
 A value with a line break or a pipe, such as `"line1` + line break + `line2"` or `x|y`, becomes `line1<br>line2` or `x\|y` in the cell.
 A value with spaces at the start or end, such as `" lead"`, loses them, and the script warns with its row and column, such as `row 2 column 1`.
+A value that already holds a literal `<br>` stays as it is, and the script warns, because `md-to-csv` would turn it into a line break.
 
 
 ## md-to-csv
@@ -103,3 +104,5 @@ plain,"a,b"
 The curly quotes become straight quotes, so the value now contains double quotes and needs quoting, with each inner quote doubled.
 
 A row such as `1,2,3` under a two-column header is reported as `row 2 (line 2): has 3 fields; the header has 2` and left unchanged.
+
+A file that starts with `name;value` is reported as `the file uses a semicolon as its delimiter, not a comma`, and left unchanged.
