@@ -19,7 +19,7 @@ Each top-level folder that holds a `SKILL.md` file is one skill.
   SKILL.md              Skill instructions with YAML frontmatter
   scripts/              Optional helper scripts for the skill
   references/           Optional reference docs that the skill loads on demand
-  tests/                Optional node:test files (*.test.mjs) for the skill's scripts
+  tests/                Optional node:test files (*.test.mjs) for the skill's scripts or the commands in its SKILL.md
   fixtures/             Optional test fixtures
   templates/            Optional files that the skill copies into another repository
   examples/             Optional example inputs, such as a filled-in config file
