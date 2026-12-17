@@ -235,7 +235,8 @@ If the file is not a valid sync CSV, or no Figma file is identified, stop and as
    ```
 
    The script joins every CSV row to its live node and classifies it byte-exactly; do not compare strings by eye.
-   `diff.json` also holds the target `fileKey` and URL, and `csvRows` with the `Key` and `English` of every TODO row as they were compared.
+   `diff.json` also holds the target `fileKey` and URL, `csvRows` with the `Key` and `English` of every TODO row as they were compared, and a `pushId`.
+   The `pushId` is new in every run, so keep the `diff.json` that the write scripts are generated from, and do not build it again before step 6.
    Its labels:
    * **updates** - TODO rows whose text, name, or both differ.
      The old value of each update is the layer's current Figma value from the live read, not the value pulled into the CSV.
@@ -310,7 +311,7 @@ If the file is not a valid sync CSV, or no Figma file is identified, stop and as
      If `use_figma` itself errors, **STOP** and follow `figma:figma-use` error recovery - do not blindly retry.
 
    Save each returned result **verbatim** to `write-results/result-NN.json` in the working folder of this push; step 6 consumes the `mutatedNodeIds` arrays from these files.
-   Never pass a result of an earlier push to step 6: a row that was written then and edited since would be marked `Pushed`.
+   Each result carries the `pushId` of its diff, and step 6 refuses a result of another push: a row that was written then and edited since would otherwise be marked `Pushed`.
    When the diff has no updates, only no-op rows, skip this step and step 5.
 
 5. **Verify.**
@@ -323,6 +324,8 @@ If the file is not a valid sync CSV, or no Figma file is identified, stop and as
    `--ids-file` needs `--diff`, because the script compares the `Key` and `English` of each row with the values in the diff.
    A row that was edited after the diff stays `TODO:` and is listed with both values: Figma has the older copy, so run the push again for it.
    A diff made by an older version of the script holds no such values and is refused; re-run the live read and the diff, and the rows that were already written come back as no-ops.
+   A result whose `pushId` is missing or is not the one in the diff exits 1, and nothing is marked.
+   Pass only the results of this push; when they are lost, re-run the live read and the diff, and never copy the IDs into `--ids` to get past the refusal.
    A result with `csOk: false` is listed as an aborted batch; run that write script again.
    Preview first - the dry run is the default - then apply with `--write`:
 

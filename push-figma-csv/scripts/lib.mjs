@@ -9,6 +9,7 @@
 // Output:
 // * Exports parsing and encoding helpers for the sibling scripts. Running the file directly prints a short notice and exits 0.
 // Version history:
+// * v1.10 - 2026-12-17 - Add exitAfterOutput, so a script that stops with an error prints its whole list through a pipe first.
 // * v1.9 - 2026-12-17 - parseSyncCsv reports a TODO row whose Figma URL names another layer than its Figma ID as an error instead of a warning, the same way as the pull-figma-csv library.
 // * v1.8 - 2026-12-08 - The live-read script reports each TEXT layer's effective visibility (visible: false when the layer or an ancestor is hidden or has opacity 0), so diff-live-rows.mjs can hold back a layer hidden since the pull; add lineEndingOf so a rewrite keeps the file's record terminator; --help prints the usage notice.
 // * v1.7 - 2026-12-08 - extractFileKey returns the branch key for a /design/<fileKey>/branch/<branchKey>/ URL; parseCsv skips a leading UTF-8 BOM (kept in the header record's raw text) and reads a CRLF line break inside a quoted cell as LF; the live-read script flags text nested at any depth inside an instance as isInstanceChild.
@@ -41,6 +42,23 @@ export function isSkipMarkerKey(key) {
 
 /** Canonical colon-form node ID, including nested instance IDs. */
 export const NODE_ID_RE = /^I?\d+:\d+(;\d+:\d+)*$/;
+
+// Exit once everything printed so far has reached the reader. A bare
+// process.exit() drops the part of a long list that a pipe has not taken yet,
+// which cut the output at 64 KB on macOS. Always await it: the script goes on
+// until the output is written.
+export async function exitAfterOutput(code) {
+  await Promise.all(
+    [process.stdout, process.stderr].map(
+      (stream) =>
+        new Promise((done) => {
+          stream.once('error', done); // the reader closed the pipe
+          stream.write('', done);
+        }),
+    ),
+  );
+  process.exit(code);
+}
 
 /** Error thrown by parseCsv with a 1-based `line` property. */
 export class CsvError extends Error {
