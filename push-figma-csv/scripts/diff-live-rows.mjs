@@ -7,17 +7,20 @@
 // * Conflicts: a TODO row whose layer is now named a skip marker ({skip} or {userInput}) or is no longer effectively visible was marked or hidden by a designer after the pull. It is held back for the user to decide, never written, the same way refresh-csv.mjs in pull-figma-csv keeps such a TODO row as a conflict. A row whose Key already is that marker renames nothing, so it is not a conflict.
 // * The CSV keeps no pulled baseline: the old value in an update is the layer's current Figma value from the live read, not the value pulled into the CSV, and the preview labels it that way.
 // * Pulled and Pushed rows that are not in live.json (the default live-read plan reads TODO rows only) get no drift check; they are counted as driftUnchecked instead of reported as missing.
+// * Target file: the diff and the preview carry the fileKey and URL from rows.json. A branch keeps its main file's node IDs, so without them the previews of a main file and of its branch are identical and the user cannot see a wrong target.
+// * csvRows records the Key and English of every TODO row as they were compared. mark-pushed-csv.mjs checks the CSV against it, so a row that was edited after the diff is not marked Pushed.
 // * Comparison is byte-exact, which is the point: whether a cell equals the live layer text must never be judged by eye.
 // Usage:
 //   node <skill-dir>/scripts/diff-live-rows.mjs rows.json live.json
 //   node <skill-dir>/scripts/diff-live-rows.mjs rows.json live.json --markdown
 //   node <skill-dir>/scripts/diff-live-rows.mjs --help
 // Output:
-// * Default: JSON on stdout: { counts, updates, noops, conflicts, skipped, drift }, where counts.driftUnchecked is the number of non-TODO rows that were not read. Feed this to emit-write-scripts.mjs, and pass it to mark-pushed-csv.mjs --diff so the no-op rows are marked Pushed.
-// * With --markdown: a human confirmation preview (diff table, counts, conflict, skipped, and drift details) instead of JSON.
+// * Default: JSON on stdout: { fileKey, urlPrefix, counts, updates, noops, conflicts, skipped, drift, csvRows }, where csvRows maps each TODO node ID to { key, english } and counts.driftUnchecked is the number of non-TODO rows that were not read. Feed this to emit-write-scripts.mjs, and pass it to mark-pushed-csv.mjs --diff so the no-op rows are marked Pushed.
+// * With --markdown: a human confirmation preview (target file, diff table, counts, conflict, skipped, and drift details) instead of JSON.
 // * A warning on stderr when live entries carry no visibility data (a live read planned before visibility was read), because hidden layers were then not checked.
 // * Exit codes: 0 success (even with zero updates), 1 incomplete live coverage, 2 invalid arguments or malformed input.
 // Version history:
+// * v1.6 - 2026-12-17 - Name the target file key and URL in the diff and at the top of the preview; record the compared Key and English of every TODO row in csvRows; do not call process.exit() after the JSON, so a piped reader gets all of it.
 // * v1.5 - 2026-12-08 - Hold back a TODO row whose layer is now named a skip marker or is hidden as a conflict instead of renaming or writing it; label the preview's old values as the current Figma values; skip the name drift check for an empty Key.
 // * v1.4 - 2026-12-08 - Hold back an empty Key (no rename to an empty name), and skip the drift check for Pulled and Pushed rows that were not read instead of reporting them as missing.
 // * v1.3 - 2026-12-02 - Generalized for use as a standalone skill: usage lines use <skill-dir> paths and generic file names.
@@ -41,6 +44,10 @@ live.json  The JSON returned by the read-only use_figma script, saved verbatim:
            an array of { id, name, characters, fonts, variableBound,
            isInstanceChild, pageId, pageName, status } entries (a wrapping
            { result: [...] } or { rows: [...] } object is also accepted).
+
+The output names the Figma file that the push writes to (fileKey and URL, from
+rows.json), and csvRows records the Key and English of every TODO row, so
+mark-pushed-csv.mjs can tell when the CSV was edited after this diff.
 
 Classifies every CSV row against the live state:
   updates  TODO rows whose text and/or name differ (grouped later by page).
@@ -139,6 +146,7 @@ if (!coverage.ok) {
   process.exit(1);
 }
 
+const csvRows = {}; // TODO node ID -> the Key and English compared here
 const updates = [];
 const noops = [];
 const conflicts = [];
@@ -214,6 +222,7 @@ for (const row of rowsDoc.rows) {
     continue;
   }
 
+  csvRows[row.nodeId] = { key: row.key, english: row.english };
   if (!live) {
     skipped.push({ nodeId: row.nodeId, reason: 'not-in-live-read' });
     continue;
@@ -306,10 +315,25 @@ const REASON_TEXT = {
   'unknown-status': 'unrecognized Status value - never pushed',
 };
 
-if (!markdown) {
+const fileKey = rowsDoc.fileKey ?? null;
+const urlPrefix = rowsDoc.urlPrefix ?? null;
+
+if (markdown) {
+  printPreview();
+} else {
   console.log(
     JSON.stringify(
-      { counts, updates, noops, conflicts, skipped, drift },
+      {
+        fileKey,
+        urlPrefix,
+        counts,
+        updates,
+        noops,
+        conflicts,
+        skipped,
+        drift,
+        csvRows,
+      },
       null,
       2,
     ),
@@ -317,87 +341,102 @@ if (!markdown) {
   console.error(
     `✅ Diff ready: ${counts.updates} update(s) (${counts.textWrites} text, ${counts.renames} rename), ${counts.noops} no-op(s), ${counts.conflicts} conflict(s), ${counts.skipped} skipped, ${counts.drift} drift finding(s).`,
   );
-  process.exit(0);
 }
 
-const out = [];
-out.push('### Push preview');
-out.push('');
-if (updates.length === 0) {
-  out.push('⚠️ Nothing to write: no TODO row produces a change.');
-} else {
-  out.push(
-    'The left side of each arrow is the layer as it is in Figma now (the live read), not the text pulled into the CSV. The CSV keeps no pulled baseline, so a designer edit made after the pull shows here as the current Figma value, and confirming replaces it.',
-  );
-  out.push('');
-  out.push(
-    '| Node ID | Layer name (current Figma -> CSV) | Text (current Figma -> CSV) | Notes |',
-  );
-  out.push('| --- | --- | --- | --- |');
-  for (const u of updates) {
-    const name =
-      u.newName !== null
-        ? `${previewCell(u.oldName)} -> ${previewCell(u.newName)}`
-        : u.nameSkipped
-          ? `(kept: ${u.nameSkipped})`
-          : '(unchanged)';
-    const text =
-      u.newText !== null
-        ? `${previewCell(u.oldText)} -> ${previewCell(u.newText)}`
-        : u.textSkipped
-          ? `(kept: ${u.textSkipped})`
-          : '(unchanged)';
-    const notes = [];
-    if (u.newText === null && u.newName !== null) notes.push('rename only');
-    if (u.mixedFonts) notes.push('⚠️ mixed fonts');
-    if (u.instanceChild) notes.push('⚠️ instance child');
-    out.push(`| \`${u.nodeId}\` | ${name} | ${text} | ${notes.join(', ')} |`);
+// The file that the push writes to. A branch shares its main file's node IDs,
+// so only this line tells the two previews apart.
+function targetLine() {
+  if (!fileKey) {
+    return '❌ Target: no Figma file identified. Do not push - ask the user for the Figma link.';
   }
+  const branchOf = String(urlPrefix ?? '').match(
+    /\/([A-Za-z0-9]+)\/branch\/[A-Za-z0-9]+/,
+  );
+  return `Target: Figma file key \`${fileKey}\`${branchOf ? ` (a branch of \`${branchOf[1]}\`)` : ''}${urlPrefix ? `, <${urlPrefix}>` : ''}`;
 }
-out.push('');
-out.push(
-  `Counts: ${counts.updates} update(s) (${counts.textWrites} text, ${counts.renames} rename), ${counts.noops} no-op(s), ${counts.conflicts} conflict(s), ${counts.skipped} skipped, ${counts.drift} drift finding(s).`,
-);
-if (conflicts.length > 0) {
-  const CONFLICT_TEXT = {
-    'skip-marker': (c) =>
-      `the layer is now named the skip marker "${previewCell(c.figma.name)}"`,
-    hidden: () => 'the layer is no longer visible in Figma',
-  };
+
+function printPreview() {
+  const out = [];
+  out.push('### Push preview');
   out.push('');
-  out.push('### Conflicts (not written - ask the user)');
+  out.push(targetLine());
   out.push('');
-  for (const c of conflicts) {
+  if (updates.length === 0) {
+    out.push('⚠️ Nothing to write: no TODO row produces a change.');
+  } else {
     out.push(
-      `- \`${c.nodeId}\` (line ${c.line}) - ${CONFLICT_TEXT[c.reason](c)}. CSV has "${previewCell(c.csv.key)}": "${previewCell(c.csv.english)}", Figma has "${previewCell(c.figma.name)}": "${previewCell(c.figma.characters)}".`,
+      'The left side of each arrow is the layer as it is in Figma now (the live read), not the text pulled into the CSV. The CSV keeps no pulled baseline, so a designer edit made after the pull shows here as the current Figma value, and confirming replaces it.',
+    );
+    out.push('');
+    out.push(
+      '| Node ID | Layer name (current Figma -> CSV) | Text (current Figma -> CSV) | Notes |',
+    );
+    out.push('| --- | --- | --- | --- |');
+    for (const u of updates) {
+      const name =
+        u.newName !== null
+          ? `${previewCell(u.oldName)} -> ${previewCell(u.newName)}`
+          : u.nameSkipped
+            ? `(kept: ${u.nameSkipped})`
+            : '(unchanged)';
+      const text =
+        u.newText !== null
+          ? `${previewCell(u.oldText)} -> ${previewCell(u.newText)}`
+          : u.textSkipped
+            ? `(kept: ${u.textSkipped})`
+            : '(unchanged)';
+      const notes = [];
+      if (u.newText === null && u.newName !== null) notes.push('rename only');
+      if (u.mixedFonts) notes.push('⚠️ mixed fonts');
+      if (u.instanceChild) notes.push('⚠️ instance child');
+      out.push(`| \`${u.nodeId}\` | ${name} | ${text} | ${notes.join(', ')} |`);
+    }
+  }
+  out.push('');
+  out.push(
+    `Counts: ${counts.updates} update(s) (${counts.textWrites} text, ${counts.renames} rename), ${counts.noops} no-op(s), ${counts.conflicts} conflict(s), ${counts.skipped} skipped, ${counts.drift} drift finding(s).`,
+  );
+  if (conflicts.length > 0) {
+    const CONFLICT_TEXT = {
+      'skip-marker': (c) =>
+        `the layer is now named the skip marker "${previewCell(c.figma.name)}"`,
+      hidden: () => 'the layer is no longer visible in Figma',
+    };
+    out.push('');
+    out.push('### Conflicts (not written - ask the user)');
+    out.push('');
+    for (const c of conflicts) {
+      out.push(
+        `- \`${c.nodeId}\` (line ${c.line}) - ${CONFLICT_TEXT[c.reason](c)}. CSV has "${previewCell(c.csv.key)}": "${previewCell(c.csv.english)}", Figma has "${previewCell(c.figma.name)}": "${previewCell(c.figma.characters)}".`,
+      );
+    }
+    out.push('');
+    out.push(
+      'To accept the Figma state, set the row Status to Pulled and refresh the CSV with pull-figma-csv, which removes the row. To push the CSV value anyway, rename or unhide the layer in Figma first, then re-run the live read and this diff.',
     );
   }
-  out.push('');
-  out.push(
-    'To accept the Figma state, set the row Status to Pulled and refresh the CSV with pull-figma-csv, which removes the row. To push the CSV value anyway, rename or unhide the layer in Figma first, then re-run the live read and this diff.',
-  );
-}
-if (skipped.length > 0) {
-  out.push('');
-  out.push('### Skipped (not written)');
-  out.push('');
-  for (const s of skipped)
-    out.push(`- \`${s.nodeId}\` - ${REASON_TEXT[s.reason] ?? s.reason}`);
-}
-if (driftUnchecked > 0) {
-  out.push('');
-  out.push(
-    `${driftUnchecked} Pulled or Pushed row(s) were not read, so they had no drift check (plan the live read with --status all to include them).`,
-  );
-}
-if (drift.length > 0) {
-  out.push('');
-  out.push('### Drift in non-TODO rows (not written - consider re-pulling)');
-  out.push('');
-  for (const d of drift) {
+  if (skipped.length > 0) {
+    out.push('');
+    out.push('### Skipped (not written)');
+    out.push('');
+    for (const s of skipped)
+      out.push(`- \`${s.nodeId}\` - ${REASON_TEXT[s.reason] ?? s.reason}`);
+  }
+  if (driftUnchecked > 0) {
+    out.push('');
     out.push(
-      `- \`${d.nodeId}\` (${d.status}) ${d.field}: CSV has "${previewCell(d.table)}", Figma has "${previewCell(d.live)}"`,
+      `${driftUnchecked} Pulled or Pushed row(s) were not read, so they had no drift check (plan the live read with --status all to include them).`,
     );
   }
+  if (drift.length > 0) {
+    out.push('');
+    out.push('### Drift in non-TODO rows (not written - consider re-pulling)');
+    out.push('');
+    for (const d of drift) {
+      out.push(
+        `- \`${d.nodeId}\` (${d.status}) ${d.field}: CSV has "${previewCell(d.table)}", Figma has "${previewCell(d.live)}"`,
+      );
+    }
+  }
+  console.log(out.join('\n'));
 }
-console.log(out.join('\n'));

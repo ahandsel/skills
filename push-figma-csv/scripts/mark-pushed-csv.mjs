@@ -6,19 +6,22 @@
 // * Safety: dry run by default; all-or-nothing validation (if any ID is not found, is duplicated, or is not in the TODO state, nothing is written). A CSV has no changelog section, so there is no changelog option.
 // * IDs can come from --ids (comma-separated, hand-confirmed subsets) or --ids-file (a JSON array of IDs, or a saved use_figma write result whose mutatedNodeIds array is used), so a long ID list never passes through hand-typing.
 // * Only fully written nodes are marked. A write result's partial entries (renamed, text held back, for example variable-bound text) and failed entries (stale, missing, or rejected) stay TODO and are listed in the output, so the next refresh cannot overwrite the unwritten English cell with Figma's text.
+// * Edited rows: a row is marked only when its Key and English still equal the values in the diff's csvRows, which are the values that were written or found live. A row that was edited after the diff stays TODO and is listed, because Figma holds the older copy and the next refresh would overwrite the edit. --ids-file therefore needs --diff. Bare --ids are the user's own confirmation; without --diff they are not compared, and the script says so.
+// * Aborted batches: a write result with csOk: false wrote nothing. It is listed, so its rows are not mistaken for written ones.
 // * No-op rows: --diff reads the diff-live-rows.mjs output and marks its no-op TODO rows Pushed too (their live name and text already match, so nothing was written), together with the empty-Key no-ops it lists as skipped "empty-key" (the text already matches and an empty Key keeps the layer name). Without it, such a row would stay TODO forever.
 // * Copy coverage is judged per row by node ID and English text: a TODO row that stays unpushed is covered only when another row with the same English text is Pushed, Pulled, or marked Pushed now. A shared layer name (Key) is not enough.
 // * A rewrite joins the records with the file's own record terminator (CRLF or LF, read from the header line) and keeps a missing final line break missing, so a CSV saved with Windows line endings does not end up with mixed ones.
 // Usage:
-//   node <skill-dir>/scripts/mark-pushed-csv.mjs figma-sync/settings-page.csv --ids-file write-results/result-01.json
+//   node <skill-dir>/scripts/mark-pushed-csv.mjs figma-sync/settings-page.csv --ids-file write-results/result-01.json --diff diff.json
 //   node <skill-dir>/scripts/mark-pushed-csv.mjs figma-sync/settings-page.csv --ids-file write-results/result-01.json --diff diff.json --write
 //   node <skill-dir>/scripts/mark-pushed-csv.mjs figma-sync/settings-page.csv --ids "123:456,789:12" --write
 //   node <skill-dir>/scripts/mark-pushed-csv.mjs --help
 // Output:
 // * Dry run (default): a preview of each row to mark Pushed or remove, and a reminder to re-run with --write. With --write: applies the edits in place.
-// * Both modes list the write-result entries kept TODO (partial or failed), then end with a copy coverage report that lists every TODO row whose English text would reach no live layer.
-// * Exit codes: 0 success (dry run or written), 1 validation failure (invalid CSV, unknown ID, non-TODO row, duplicate ID), 2 invalid arguments or unreadable file.
+// * Both modes list the write-result entries kept TODO (partial or failed), the rows edited after the diff, and the aborted batches, then end with a copy coverage report that lists every TODO row whose English text would reach no live layer.
+// * Exit codes: 0 success (dry run or written), 1 validation failure (invalid CSV, unknown ID, non-TODO row, duplicate ID, ID that the diff does not hold), 2 invalid arguments or unreadable file (including --ids-file without --diff, and a diff from a version without csvRows).
 // Version history:
+// * v1.8 - 2026-12-17 - Keep a row TODO when its Key or English changed after the diff, and require --diff with --ids-file for that check; report write results with csOk: false; set process.exitCode instead of calling process.exit() after the preview, so a piped reader gets all of it.
 // * v1.7 - 2026-12-08 - Add --diff to mark the diff's no-op TODO rows (including empty-Key no-ops) Pushed, so the coverage report no longer lists copy that is already live; keep the file's record terminator (CRLF or LF) on a rewrite.
 // * v1.6 - 2026-12-08 - List the partial and failed entries of a write result as kept TODO, and judge copy coverage by node ID and English text instead of by Key.
 // * v1.5 - 2026-12-02 - Generalized for use as a standalone skill: usage lines use <skill-dir> paths and generic file names.
@@ -37,7 +40,7 @@ import {
   parseSyncCsv,
 } from './lib.mjs';
 
-const USAGE = `Usage: node <skill-dir>/scripts/mark-pushed-csv.mjs <csv-file> [--ids LIST] [--ids-file PATH] [--diff PATH] [--write]
+const USAGE = `Usage: node <skill-dir>/scripts/mark-pushed-csv.mjs <csv-file> [--ids LIST] [--ids-file PATH --diff PATH] [--write]
 
 Updates a sync CSV produced by pull-figma-csv after a successful push. Pass
 only the Figma IDs that were verified written to Figma.
@@ -50,9 +53,10 @@ For each matched TODO row:
 The default run is a preview (dry run). Validation is all-or-nothing: when any
 ID is not found, is duplicated in the file, or is not in the TODO state, the
 script reports the problem and writes nothing. Untouched rows are preserved
-byte-for-byte. A write result's "partial" entries (renamed, but the text was
-held back) and "failed" entries (stale, missing, or rejected) are never marked
-and are listed as kept TODO. Both modes end with a copy coverage report that
+byte-for-byte. A row whose Key or English changed after the diff stays TODO and
+is listed, because Figma holds the older copy. A write result's "partial"
+entries (renamed, but the text was held back) and "failed" entries (stale,
+missing, or rejected) are never marked and are listed as kept TODO. Both modes end with a copy coverage report that
 lists every TODO row whose English text would reach no live layer (no other
 row with the same text is Pushed or Pulled). A rewrite keeps the file's
 record terminator (CRLF or LF).
@@ -64,8 +68,9 @@ Options:
                    ID strings, or a saved use_figma write result object whose
                    "mutatedNodeIds" array is used (its "partial" and "failed"
                    entries are reported, never marked). Repeatable; combines
-                   with --ids.
-  --diff PATH      The diff-live-rows.mjs output the push was built from.
+                   with --ids. Needs --diff.
+  --diff PATH      The diff-live-rows.mjs output the push was built from. Each
+                   row is compared with the Key and English recorded there.
                    Its no-op TODO rows (live name and text already match)
                    and its empty-Key no-ops (skipped "empty-key", text
                    already matching) are marked Pushed too, because their
@@ -76,7 +81,8 @@ Options:
 Exit codes:
   0  Success (dry run or written).
   1  Validation failure - nothing was written.
-  2  Invalid arguments or unreadable file.`;
+  2  Invalid arguments or unreadable file, --ids-file without --diff, or a
+     diff made by an older diff-live-rows.mjs.`;
 
 let opts;
 let positionals;
@@ -111,6 +117,7 @@ const cliIds = (opts.ids ?? [])
   .filter(Boolean);
 const fileIds = [];
 const notWritten = []; // { id, reason } from write results' partial and failed
+const aborted = []; // { path, count } from write results with csOk: false
 for (const path of opts['ids-file'] ?? []) {
   let raw;
   try {
@@ -132,6 +139,7 @@ for (const path of opts['ids-file'] ?? []) {
   }
   fileIds.push(...arr);
   if (!Array.isArray(raw)) {
+    if (raw.csOk === false) aborted.push({ path, count: raw.count });
     for (const p of Array.isArray(raw.partial) ? raw.partial : []) {
       if (typeof p?.id !== 'string') continue;
       notWritten.push({
@@ -151,9 +159,16 @@ for (const path of opts['ids-file'] ?? []) {
     }
   }
 }
+if (opts['ids-file'] && !opts.diff) {
+  console.error(
+    '❌ --ids-file needs --diff: pass the diff.json that the push was built from, so a row that was edited after the diff is not marked Pushed.',
+  );
+  process.exit(2);
+}
 // No-op rows from the diff: their copy is already live, so nothing was
 // written, yet they are done.
 const noopIds = [];
+let csvRows = null; // node ID -> the Key and English that the diff compared
 if (opts.diff) {
   let diff;
   try {
@@ -167,6 +182,13 @@ if (opts.diff) {
   if (!Array.isArray(noops) || noops.some((v) => typeof v !== 'string')) {
     console.error(
       `❌ ${opts.diff} has no "noops" string array - pass the output of diff-live-rows.mjs.`,
+    );
+    process.exit(2);
+  }
+  csvRows = diff.csvRows;
+  if (!csvRows || typeof csvRows !== 'object' || Array.isArray(csvRows)) {
+    console.error(
+      `❌ ${opts.diff} has no "csvRows", so it was made by an older diff-live-rows.mjs, and edits made after it cannot be found. Re-run the live read and diff-live-rows.mjs: a row that was already written comes back as a no-op, and --diff then marks it Pushed.`,
     );
     process.exit(2);
   }
@@ -214,6 +236,7 @@ if (csv.errors.length > 0) {
 const byId = new Map(csv.rows.map((r) => [r.id, r]));
 const problems = [];
 const targets = [];
+const edited = []; // the CSV row changed after the diff
 for (const id of ids) {
   const row = byId.get(id);
   if (!row) {
@@ -224,6 +247,15 @@ for (const id of ids) {
     problems.push(
       `row ${id} (line ${row.line}) has status "${row.rawStatus}", not TODO - only successfully pushed TODO rows are updated`,
     );
+  } else if (csvRows && !csvRows[id]) {
+    problems.push(
+      `row ${id} (line ${row.line}) is not in ${opts.diff} - pass the diff that the push was built from`,
+    );
+  } else if (
+    csvRows &&
+    (csvRows[id].key !== row.key || csvRows[id].english !== row.english)
+  ) {
+    edited.push({ row, compared: csvRows[id] });
   } else {
     targets.push(row);
   }
@@ -293,6 +325,29 @@ for (const r of removed) {
   console.log(`      old: ${preview(r.oldLine)}`);
 }
 
+if (cliIds.length > 0 && !csvRows) {
+  console.log(
+    '⚠️ No --diff, so the rows were not compared with the copy that was written. An edit made after the push would be marked Pushed too.',
+  );
+}
+// The CSV row no longer holds the copy that Figma has, so it is not pushed.
+if (edited.length > 0) {
+  const full = (s) => String(s).replaceAll('\n', '\\n');
+  console.log(
+    `⚠️ ${edited.length} row(s) kept TODO - the CSV row was edited after the diff, so Figma has the older copy. Run the push again for them:`,
+  );
+  for (const { row, compared } of edited) {
+    console.log(`   - ${row.id} line ${row.line}`);
+    console.log(`      Diff: ${full(compared.key)}: ${full(compared.english)}`);
+    console.log(`      CSV:  ${full(row.key)}: ${full(row.english)}`);
+  }
+}
+for (const a of aborted) {
+  console.log(
+    `⚠️ ${a.path}: the batch was aborted (csOk: false), so nothing in it was written${typeof a.count === 'number' ? ` (${a.count} row(s))` : ''}. Run that write script again, and pass its new result.`,
+  );
+}
+
 // Entries the write results report as not fully written stay TODO.
 const keptTodo = new Map();
 for (const n of notWritten) {
@@ -334,7 +389,7 @@ if (unapplied.length > 0) {
   for (const r of unapplied) {
     console.log(`   - ${r.key.trim()} (${r.id}): ${preview(r.english)}`);
   }
-} else if (remainingTodo.length > 0) {
+} else if (remainingTodo.length > 0 && aborted.length === 0) {
   console.log(
     "✅ Every remaining TODO row's English text also lives in a Pushed or Pulled row - no copy is lost.",
   );
@@ -342,26 +397,26 @@ if (unapplied.length > 0) {
 
 if (!opts.write) {
   console.log('⚠️ Dry run - no changes written. Re-run with --write to apply.');
-  process.exit(0);
+} else if (total === 0) {
+  console.log(`⚠️ No row was marked - ${csvPath} is unchanged.`);
+} else {
+  applyChanges();
 }
 
-if (total === 0) {
-  console.log(`⚠️ No row was fully written - ${csvPath} is unchanged.`);
-  process.exit(0);
+function applyChanges() {
+  try {
+    writeFileSync(csvPath, outContent);
+  } catch (e) {
+    console.error(`❌ Cannot write ${csvPath}: ${e.message}`);
+    process.exitCode = 2;
+    return;
+  }
+  const parts = [];
+  if (markedPushed.length > 0) {
+    parts.push(`marked ${markedPushed.length} row(s) Pushed`);
+  }
+  if (removed.length > 0) {
+    parts.push(`removed ${removed.length} skip-marker row(s)`);
+  }
+  console.log(`✅ ${parts.join(' and ')} in ${csvPath}.`);
 }
-
-try {
-  writeFileSync(csvPath, outContent);
-} catch (e) {
-  console.error(`❌ Cannot write ${csvPath}: ${e.message}`);
-  process.exit(2);
-}
-
-const parts = [];
-if (markedPushed.length > 0) {
-  parts.push(`marked ${markedPushed.length} row(s) Pushed`);
-}
-if (removed.length > 0) {
-  parts.push(`removed ${removed.length} skip-marker row(s)`);
-}
-console.log(`✅ ${parts.join(' and ')} in ${csvPath}.`);

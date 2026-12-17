@@ -6,6 +6,7 @@
 // Output:
 // * Standard node:test runner output; exit code 0 when all tests pass, 1 otherwise.
 // Version history:
+// * v1.8 - 2026-12-17 - Cover a CSV row edited after the diff, the --diff that --ids-file now needs, a Figma ID that names another layer than its URL, reused working folders, the target file in the preview, the diff, and the write scripts, automatic layer names, a component and its instance in one push, aborted batches, the --ids subset, fonts of every text segment, and output through a pipe.
 // * v1.7 - 2026-12-08 - Cover the one-file-per-CSV refusal, skip-marker and hidden conflicts, the visibility field of the live read, the preview's current-Figma labels, no-op rows marked Pushed with --diff, CRLF record terminators, the 45,000-character script budget, and page names with line breaks.
 // * v1.6 - 2026-12-08 - Cover branch-URL file keys, the UTF-8 BOM header, CRLF cells, unread Pulled rows, the empty Key, nested instance text, the stale guard, partial writes of variable-bound rows, and copy coverage by English text, and fix the documented run command.
 // * v1.5 - 2026-12-07 - Use generic sample copy ("Add items") to match the updated fixtures.
@@ -36,6 +37,7 @@ const scriptsDir = join(here, '..', 'scripts');
 const fixturesDir = join(here, '..', 'fixtures');
 const syncFixture = join(fixturesDir, 'sample-sync.csv');
 const liveFixture = join(fixturesDir, 'sample-live.json');
+const FILE_KEY = 'AbCdEf123'; // the file that the fixtures point at
 
 function run(script, args) {
   const r = spawnSync(process.execPath, [join(scriptsDir, script), ...args], {
@@ -175,7 +177,7 @@ test('parse: rejects a CSV with a bad header, writing no rows', () => {
   assert.match(stderr, /bad header/);
 });
 
-test('parse: URL/ID consistency compares instance roots', () => {
+test('parse: URL/ID consistency compares instance roots, and refuses a TODO row that names two layers', () => {
   const dir = tempDir();
   const p = join(dir, 'instance.csv');
   const prefix = 'https://www.figma.com/design/AbCdEf123/Sample-File';
@@ -190,13 +192,29 @@ test('parse: URL/ID consistency compares instance roots', () => {
       '',
     ].join('\n'),
   );
-  const { code, stderr } = run('parse-sync-csv.mjs', [p]);
-  assert.equal(code, 0);
+  const { code, stdout, stderr } = run('parse-sync-csv.mjs', [p]);
+  assert.equal(code, 1);
+  assert.equal(stdout, '');
   // Instance-root URLs are consistent with the full instance-path IDs.
   assert.doesNotMatch(stderr, /Figma ID I10:10;20:30/);
   assert.doesNotMatch(stderr, /Figma ID I11:10;20:30;40:50/);
-  // A URL at a genuinely different node still warns.
-  assert.match(stderr, /points at 99:9, not at this row's Figma ID 12:1/);
+  // A TODO row whose URL names a different node would be written to the wrong
+  // layer, so it is an error.
+  assert.match(
+    stderr,
+    /❌ .*:5: Figma URL points at 99:9, not at this row's Figma ID 12:1/,
+  );
+  // A Pulled row is never written, so there it stays a warning.
+  writeFileSync(
+    p,
+    readFileSync(p, 'utf8').replace(
+      'Different node,TODO:',
+      'Different node,Pulled',
+    ),
+  );
+  const pulled = run('parse-sync-csv.mjs', [p]);
+  assert.equal(pulled.code, 0, pulled.stderr);
+  assert.match(pulled.stderr, /⚠️ .*points at 99:9/);
 });
 
 test('parse: refuses duplicate Figma IDs', () => {
@@ -365,6 +383,7 @@ test('emit: a rejected write never reaches mutatedNodeIds', async () => {
   writeFileSync(
     diffPath,
     JSON.stringify({
+      fileKey: FILE_KEY,
       updates: [
         update('50:1', 'new_key', 'new text'),
         update('50:2', null, 'new text'),
@@ -417,6 +436,7 @@ test('emit: a descendant ID on an unloaded page resolves via page.loadAsync', as
   writeFileSync(
     diffPath,
     JSON.stringify({
+      fileKey: FILE_KEY,
       updates: [
         {
           nodeId: fullId,
@@ -480,7 +500,7 @@ test('emit: batches cap at 60 nodes and stay page-agnostic', () => {
     mixedFonts: false,
     instanceChild: false,
   }));
-  writeFileSync(diffPath, JSON.stringify({ updates }));
+  writeFileSync(diffPath, JSON.stringify({ fileKey: FILE_KEY, updates }));
   const outDir = join(dir, 'out');
   const { code, stdout } = run('emit-write-scripts.mjs', [
     diffPath,
@@ -505,6 +525,7 @@ test('emit: refuses to blank a layer without --allow-empty', async () => {
   writeFileSync(
     diffPath,
     JSON.stringify({
+      fileKey: FILE_KEY,
       updates: [
         {
           nodeId: '30:1',
@@ -676,12 +697,15 @@ test('mark-pushed: --ids-file with a saved write result equals --ids', () => {
   const dir = tempDir();
   const viaIds = join(dir, 'via-ids.csv');
   const viaFile = join(dir, 'via-file.csv');
+  const { diffPath } = makeDiff(dir);
   copyFileSync(syncFixture, viaIds);
   copyFileSync(syncFixture, viaFile);
   const byIds = run('mark-pushed-csv.mjs', [
     viaIds,
     '--ids',
     '10:1,10:3',
+    '--diff',
+    diffPath,
     '--write',
   ]);
   assert.equal(byIds.code, 0, byIds.stderr);
@@ -699,6 +723,8 @@ test('mark-pushed: --ids-file with a saved write result equals --ids', () => {
     viaFile,
     '--ids-file',
     resultPath,
+    '--diff',
+    diffPath,
     '--write',
   ]);
   assert.equal(byFile.code, 0, byFile.stderr);
@@ -1108,7 +1134,14 @@ test('emit: a layer edited after the live read is reported stale and left untouc
   writeFileSync(
     diffPath,
     JSON.stringify({
+      fileKey: FILE_KEY,
       updates: [update('70:1'), update('70:2'), update('70:3')],
+      noops: [],
+      csvRows: {
+        '70:1': { key: 'key_70_1', english: 'new text' },
+        '70:2': { key: 'key_70_2', english: 'new text' },
+        '70:3': { key: 'key_70_3', english: 'new text' },
+      },
     }),
   );
   const outDir = join(dir, 'out');
@@ -1152,6 +1185,8 @@ test('emit: a layer edited after the live read is reported stale and left untouc
     csvPath,
     '--ids-file',
     resultPath,
+    '--diff',
+    diffPath,
     '--write',
   ]);
   assert.equal(mark.code, 0, mark.stderr);
@@ -1227,6 +1262,8 @@ test('push: a variable-bound row with a new Key and new English stays TODO after
     csvPath,
     '--ids-file',
     resultPath,
+    '--diff',
+    diffPath,
     '--write',
   ]);
   assert.equal(mark.code, 0, mark.stderr);
@@ -1481,7 +1518,7 @@ test('emit: every write script stays within the 45,000-character budget for long
     mixedFonts: false,
     instanceChild: false,
   }));
-  writeFileSync(diffPath, JSON.stringify({ updates }));
+  writeFileSync(diffPath, JSON.stringify({ fileKey: FILE_KEY, updates }));
   const outDir = join(dir, 'out');
   const { code, stderr } = run('emit-write-scripts.mjs', [
     diffPath,
@@ -1515,6 +1552,7 @@ test('emit: refuses one update too long for a single write script', () => {
   writeFileSync(
     diffPath,
     JSON.stringify({
+      fileKey: FILE_KEY,
       updates: [
         {
           nodeId: '81:1',
@@ -1567,7 +1605,7 @@ test('emit: a page name with a line break cannot break out of the comment', asyn
     mixedFonts: false,
     instanceChild: false,
   }));
-  writeFileSync(diffPath, JSON.stringify({ updates }));
+  writeFileSync(diffPath, JSON.stringify({ fileKey: FILE_KEY, updates }));
   const outDir = join(dir, 'out');
   const emit = run('emit-write-scripts.mjs', [diffPath, '--out-dir', outDir]);
   assert.equal(emit.code, 0, emit.stderr);
@@ -1588,4 +1626,641 @@ test('emit: a page name with a line break cannot break out of the comment', asyn
     result.mutatedNodeIds,
     updates.map((u) => u.nodeId),
   );
+});
+
+// ---------- A CSV row edited between the diff and the mark step ----------
+
+// Parse, diff, emit, and run one push against mock layers.
+async function pushOnce(dir, csvContent, live, nodes) {
+  const { csvPath, diff } = diffFor(dir, csvContent, live);
+  assert.equal(diff.code, 0, diff.stderr);
+  const diffPath = join(dir, 'diff.json');
+  writeFileSync(diffPath, diff.stdout);
+  const outDir = join(dir, 'write-scripts');
+  const emit = run('emit-write-scripts.mjs', [diffPath, '--out-dir', outDir]);
+  assert.equal(emit.code, 0, emit.stderr);
+  const result = await runWriteScript(
+    readFileSync(join(outDir, 'write-batch-01.js'), 'utf8'),
+    makeMockFigma(nodes),
+  );
+  const resultPath = join(dir, 'result-01.json');
+  writeFileSync(resultPath, JSON.stringify(result));
+  return { csvPath, diffPath, resultPath, result };
+}
+
+function statusesOf(csvPath) {
+  return Object.fromEntries(
+    JSON.parse(run('parse-sync-csv.mjs', [csvPath]).stdout).rows.map((r) => [
+      r.nodeId,
+      r.status,
+    ]),
+  );
+}
+
+test('mark-pushed: a row edited after the diff stays TODO, written and no-op rows alike', async () => {
+  const dir = tempDir();
+  const content = [
+    'Key,English,Status,Figma ID,Figma URL',
+    `k1,New one,TODO:,1:1,${PREFIX}?node-id=1-1`,
+    `k2,Same,TODO:,1:2,${PREFIX}?node-id=1-2`,
+    `k3,New three,TODO:,1:3,${PREFIX}?node-id=1-3`,
+    `k4,New four,TODO:,1:4,${PREFIX}?node-id=1-4`,
+    '',
+  ].join('\n');
+  const { csvPath, diffPath, resultPath, result } = await pushOnce(
+    dir,
+    content,
+    [
+      liveEntry('1:1', 'k1', 'Old one'),
+      liveEntry('1:2', 'k2', 'Same'),
+      liveEntry('1:3', 'k3', 'Old three'),
+      liveEntry('1:4', 'k4', 'Old four'),
+    ],
+    ['one', null, 'three', 'four'].map((n, i) =>
+      makeTextNode({
+        id: `1:${i + 1}`,
+        name: `k${i + 1}`,
+        characters: n ? `Old ${n}` : 'Same',
+      }),
+    ),
+  );
+  assert.deepEqual(result.mutatedNodeIds, ['1:1', '1:3', '1:4']);
+  // While the push was confirmed, the user fixed two texts and one key.
+  const edited = content
+    .replace('New one', 'New one revised')
+    .replace('k2,Same', 'k2,Same but edited')
+    .replace('k4,New four', 'k4_renamed,New four');
+  writeFileSync(csvPath, edited);
+  const mark = run('mark-pushed-csv.mjs', [
+    csvPath,
+    '--ids-file',
+    resultPath,
+    '--diff',
+    diffPath,
+    '--write',
+  ]);
+  assert.equal(mark.code, 0, mark.stderr);
+  assert.match(mark.stdout, /3 row\(s\) kept TODO - the CSV row was edited/);
+  assert.match(mark.stdout, /1:1 line 2\n\s+Diff: k1: New one\n/);
+  assert.match(mark.stdout, /CSV: +k1: New one revised/);
+  assert.match(mark.stdout, /marked 1 row\(s\) Pushed/);
+  assert.deepEqual(statusesOf(csvPath), {
+    '1:1': 'todo',
+    '1:2': 'todo',
+    '1:3': 'pushed',
+    '1:4': 'todo',
+  });
+  assert.equal(
+    readFileSync(csvPath, 'utf8'),
+    edited.replace('New three,TODO:', 'New three,Pushed'),
+  );
+});
+
+test('mark-pushed: write results need the diff they came from', () => {
+  const dir = tempDir();
+  const { diffPath, diff } = makeDiff(dir);
+  const file = join(dir, 'sync.csv');
+  copyFileSync(syncFixture, file);
+  const before = readFileSync(file, 'utf8');
+  const resultPath = join(dir, 'result-01.json');
+  const save = (ids) =>
+    writeFileSync(
+      resultPath,
+      JSON.stringify({ csOk: true, mutatedNodeIds: ids, failed: [] }),
+    );
+  save(['10:1']);
+  const mark = (...extra) =>
+    run('mark-pushed-csv.mjs', [
+      file,
+      '--ids-file',
+      resultPath,
+      ...extra,
+      '--write',
+    ]);
+  const without = mark();
+  assert.equal(without.code, 2);
+  assert.match(without.stderr, /--ids-file needs --diff/);
+  // A diff from a version that did not record the compared values.
+  const oldDiff = join(dir, 'old-diff.json');
+  const { csvRows, ...older } = diff;
+  assert.ok(csvRows['10:1']);
+  writeFileSync(oldDiff, JSON.stringify(older));
+  const old = mark('--diff', oldDiff);
+  assert.equal(old.code, 2);
+  assert.match(old.stderr, /older diff-live-rows\.mjs/);
+  // A diff from another push does not hold the written row.
+  const otherDiff = join(dir, 'other-diff.json');
+  writeFileSync(otherDiff, JSON.stringify({ ...diff, noops: [], csvRows: {} }));
+  const other = mark('--diff', otherDiff);
+  assert.equal(other.code, 1);
+  assert.match(other.stderr, /10:1 \(line \d+\) is not in .*other-diff\.json/);
+  assert.equal(readFileSync(file, 'utf8'), before);
+  assert.equal(mark('--diff', diffPath).code, 0);
+});
+
+test('mark-pushed: --ids without --diff says that the rows were not compared', () => {
+  const dir = tempDir();
+  const file = join(dir, 'sync.csv');
+  copyFileSync(syncFixture, file);
+  const bare = run('mark-pushed-csv.mjs', [file, '--ids', '10:1']);
+  assert.equal(bare.code, 0, bare.stderr);
+  assert.match(bare.stdout, /No --diff, so the rows were not compared/);
+  const { diffPath } = makeDiff(dir);
+  const compared = run('mark-pushed-csv.mjs', [
+    file,
+    '--ids',
+    '10:1',
+    '--diff',
+    diffPath,
+  ]);
+  assert.doesNotMatch(compared.stdout, /No --diff/);
+});
+
+test('mark-pushed: an aborted batch is reported, never called covered', () => {
+  const dir = tempDir();
+  const csv = [
+    'Key,English,Status,Figma ID,Figma URL',
+    `k1,Save,TODO:,1:1,${PREFIX}?node-id=1-1`,
+    `k2,Save,Pulled,1:2,${PREFIX}?node-id=1-2`,
+    '',
+  ].join('\n');
+  const { csvPath, diff } = diffFor(dir, csv, [
+    liveEntry('1:1', 'k1', 'Old'),
+    liveEntry('1:2', 'k2', 'Save'),
+  ]);
+  const diffPath = join(dir, 'diff.json');
+  writeFileSync(diffPath, diff.stdout);
+  const resultPath = join(dir, 'result-01.json');
+  writeFileSync(
+    resultPath,
+    JSON.stringify({
+      csOk: false,
+      aborted: true,
+      count: 1,
+      mutatedNodeIds: [],
+      partial: [],
+      failed: [],
+    }),
+  );
+  const mark = run('mark-pushed-csv.mjs', [
+    csvPath,
+    '--ids-file',
+    resultPath,
+    '--diff',
+    diffPath,
+    '--write',
+  ]);
+  assert.equal(mark.code, 0, mark.stderr);
+  assert.match(mark.stdout, /result-01\.json: the batch was aborted/);
+  assert.match(mark.stdout, /\(1 row\(s\)\)/);
+  assert.doesNotMatch(mark.stdout, /no copy is lost/);
+  assert.equal(readFileSync(csvPath, 'utf8'), csv);
+});
+
+// ---------- Reused working folders ----------
+
+function todoRows(count) {
+  return {
+    rows: Array.from({ length: count }, (_, i) => ({
+      line: i + 2,
+      nodeId: `1:${i + 1}`,
+      key: `k${i + 1}`,
+      english: 'Text',
+      status: 'todo',
+      rawStatus: 'TODO:',
+    })),
+  };
+}
+
+test('plan-live-read: a smaller second plan leaves no file of the first one', () => {
+  const dir = tempDir();
+  const outDir = join(dir, 'live-chunks');
+  const rowsPath = join(dir, 'rows.json');
+  writeFileSync(rowsPath, JSON.stringify(todoRows(130)));
+  assert.equal(
+    run('plan-live-read.mjs', [rowsPath, '--out-dir', outDir]).code,
+    0,
+  );
+  assert.ok(existsSync(join(outDir, 'read-chunk-03.js')));
+  // Files that the script did not write are never deleted.
+  writeFileSync(join(outDir, 'notes.txt'), 'mine');
+  writeFileSync(join(outDir, 'my-read-chunk-03.js'), 'mine');
+  writeFileSync(rowsPath, JSON.stringify(todoRows(1)));
+  assert.equal(
+    run('plan-live-read.mjs', [rowsPath, '--out-dir', outDir]).code,
+    0,
+  );
+  assert.deepEqual(readdirSync(outDir).sort(), [
+    'chunk-01-ids.json',
+    'manifest.json',
+    'my-read-chunk-03.js',
+    'notes.txt',
+    'read-chunk-01.js',
+  ]);
+});
+
+test('plan-live-read: refuses a folder that holds results of an earlier read', () => {
+  const dir = tempDir();
+  const outDir = join(dir, 'live-chunks');
+  const rowsPath = join(dir, 'rows.json');
+  writeFileSync(rowsPath, JSON.stringify(todoRows(61)));
+  assert.equal(
+    run('plan-live-read.mjs', [rowsPath, '--out-dir', outDir]).code,
+    0,
+  );
+  writeFileSync(join(outDir, 'result-02.json'), '[]');
+  const before = readdirSync(outDir).sort();
+  writeFileSync(rowsPath, JSON.stringify(todoRows(1)));
+  const r = run('plan-live-read.mjs', [rowsPath, '--out-dir', outDir]);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /1 result file\(s\) of an earlier live read/);
+  assert.match(r.stderr, /result-02\.json/);
+  assert.deepEqual(readdirSync(outDir).sort(), before);
+});
+
+test('emit: --ids writes only the confirmed rows, and no older batch survives in the folder', async () => {
+  const dir = tempDir();
+  const diffPath = join(dir, 'diff.json');
+  const updates = Array.from({ length: 70 }, (_, i) => ({
+    nodeId: `60:${i + 1}`,
+    pageId: 'P:1',
+    pageName: 'Page 1',
+    oldName: 'old',
+    newName: null,
+    oldText: 'x',
+    newText: `text ${i + 1}`,
+    textSkipped: null,
+    mixedFonts: false,
+    instanceChild: false,
+  }));
+  writeFileSync(diffPath, JSON.stringify({ fileKey: FILE_KEY, updates }));
+  const outDir = join(dir, 'out');
+  const all = run('emit-write-scripts.mjs', [diffPath, '--out-dir', outDir]);
+  assert.equal(all.code, 0, all.stderr);
+  assert.ok(existsSync(join(outDir, 'write-batch-02.js')));
+  writeFileSync(join(outDir, 'write-batch-notes.js'), 'mine');
+  const unknown = run('emit-write-scripts.mjs', [
+    diffPath,
+    '--out-dir',
+    outDir,
+    '--ids',
+    '60:1,99:9',
+  ]);
+  assert.equal(unknown.code, 2);
+  assert.match(unknown.stderr, /99:9/);
+  assert.ok(existsSync(join(outDir, 'write-batch-02.js')));
+  const some = run('emit-write-scripts.mjs', [
+    diffPath,
+    '--out-dir',
+    outDir,
+    '--ids',
+    '60:1,60:65',
+  ]);
+  assert.equal(some.code, 0, some.stderr);
+  assert.match(some.stdout, /Deleted 2 write script\(s\) of an earlier run/);
+  assert.deepEqual(readdirSync(outDir).sort(), [
+    'write-batch-01.js',
+    'write-batch-notes.js',
+  ]);
+  const nodes = updates.map((u) =>
+    makeTextNode({ id: u.nodeId, name: 'old', characters: 'x' }),
+  );
+  const result = await runWriteScript(
+    readFileSync(join(outDir, 'write-batch-01.js'), 'utf8'),
+    makeMockFigma(nodes),
+  );
+  assert.deepEqual(result.mutatedNodeIds, ['60:1', '60:65']);
+  assert.equal(nodes.filter((n) => n.characters !== 'x').length, 2);
+});
+
+// ---------- The target file ----------
+
+test('diff and emit: the preview, the diff, and the write scripts name the target file', () => {
+  const branchPrefix =
+    'https://www.figma.com/design/AbCdEf123/branch/BranchKey456/Sample-File';
+  const previewOf = (prefix) => {
+    const dir = tempDir();
+    const csv = [
+      'Key,English,Status,Figma ID,Figma URL',
+      `k,New,TODO:,1:1,${prefix}?node-id=1-1`,
+      '',
+    ].join('\n');
+    const { rowsPath, livePath, diff } = diffFor(dir, csv, [
+      liveEntry('1:1', 'k', 'Old'),
+    ]);
+    const diffPath = join(dir, 'diff.json');
+    writeFileSync(diffPath, diff.stdout);
+    const outDir = join(dir, 'out');
+    const emit = run('emit-write-scripts.mjs', [diffPath, '--out-dir', outDir]);
+    assert.equal(emit.code, 0, emit.stderr);
+    return {
+      diff: JSON.parse(diff.stdout),
+      preview: run('diff-live-rows.mjs', [rowsPath, livePath, '--markdown'])
+        .stdout,
+      emit: emit.stdout,
+      script: readFileSync(join(outDir, 'write-batch-01.js'), 'utf8'),
+    };
+  };
+  const main = previewOf(PREFIX);
+  const branch = previewOf(branchPrefix);
+  // A branch keeps its main file's node IDs, so only the target differs.
+  assert.notEqual(main.preview, branch.preview);
+  assert.ok(
+    main.preview.includes(`Target: Figma file key \`AbCdEf123\`, <${PREFIX}>`),
+  );
+  assert.ok(
+    branch.preview.includes(
+      `Target: Figma file key \`BranchKey456\` (a branch of \`AbCdEf123\`), <${branchPrefix}>`,
+    ),
+  );
+  assert.equal(branch.diff.fileKey, 'BranchKey456');
+  assert.equal(branch.diff.urlPrefix, branchPrefix);
+  assert.ok(
+    branch.script.includes(
+      `// Target fileKey: BranchKey456 (${branchPrefix})\n`,
+    ),
+  );
+  assert.match(branch.emit, /Target fileKey: BranchKey456/);
+  assert.ok(main.script.includes('// Target fileKey: AbCdEf123 ('));
+});
+
+test('diff and emit: a CSV without a Figma URL has no target, so nothing is emitted', () => {
+  const dir = tempDir();
+  const csv = [
+    'Key,English,Status,Figma ID,Figma URL',
+    'k,New,TODO:,1:1,',
+    '',
+  ].join('\n');
+  const { rowsPath, livePath, diff } = diffFor(dir, csv, [
+    liveEntry('1:1', 'k', 'Old'),
+  ]);
+  const md = run('diff-live-rows.mjs', [rowsPath, livePath, '--markdown']);
+  assert.match(md.stdout, /❌ Target: no Figma file identified/);
+  const diffPath = join(dir, 'diff.json');
+  writeFileSync(diffPath, diff.stdout);
+  const outDir = join(dir, 'out');
+  const emit = run('emit-write-scripts.mjs', [diffPath, '--out-dir', outDir]);
+  assert.equal(emit.code, 2);
+  assert.match(emit.stderr, /names no Figma file/);
+  assert.equal(existsSync(outDir), false);
+});
+
+// ---------- Layer names and instances ----------
+
+// Figma derives the name of a text layer from its text until someone names it.
+function makeAutoNamedNode({ id, characters }) {
+  let name = characters;
+  let text = characters;
+  let autoRename = true;
+  const node = makeTextNode({ id, name, characters });
+  Object.defineProperty(node, 'name', {
+    get: () => name,
+    set: (v) => {
+      name = v;
+      autoRename = false;
+    },
+  });
+  Object.defineProperty(node, 'characters', {
+    get: () => text,
+    set: (v) => {
+      text = v;
+      if (autoRename) name = v;
+    },
+  });
+  return node;
+}
+
+test('push: a text write keeps the layer name that Figma would change', async () => {
+  const dir = tempDir();
+  const csv = [
+    'Key,English,Status,Figma ID,Figma URL',
+    `Add item,Add a team member,TODO:,1:1,${PREFIX}?node-id=1-1`,
+    `,Add a guest,TODO:,1:2,${PREFIX}?node-id=1-2`,
+    `new_key,Add an owner,TODO:,1:3,${PREFIX}?node-id=1-3`,
+    '',
+  ].join('\n');
+  const nodes = ['1:1', '1:2', '1:3'].map((id) =>
+    makeAutoNamedNode({ id, characters: 'Add item' }),
+  );
+  const { result } = await pushOnce(
+    dir,
+    csv,
+    nodes.map((n) => liveEntry(n.id, 'Add item', 'Add item')),
+    nodes,
+  );
+  assert.deepEqual(result.failed, []);
+  assert.deepEqual(result.mutatedNodeIds, ['1:1', '1:2', '1:3']);
+  assert.deepEqual(
+    nodes.map((n) => [n.name, n.characters]),
+    [
+      ['Add item', 'Add a team member'],
+      ['Add item', 'Add a guest'],
+      ['new_key', 'Add an owner'],
+    ],
+  );
+});
+
+test('push: an instance that took over its component text is written, not stale', async () => {
+  const dir = tempDir();
+  const csv = [
+    'Key,English,Status,Figma ID,Figma URL',
+    `label,Save changes,TODO:,1:1,${PREFIX}?node-id=1-1`,
+    `label,Save changes,TODO:,I2:1;1:1,${PREFIX}?node-id=2-1`,
+    `label,Save as,TODO:,I3:1;1:1,${PREFIX}?node-id=3-1`,
+    '',
+  ].join('\n');
+  const main = makeTextNode({ id: '1:1', name: 'label', characters: 'Save' });
+  let overrides = 0;
+  const instance = (id) => {
+    const node = makeTextNode({ id, name: 'label', characters: 'Save' });
+    let own = null;
+    Object.defineProperty(node, 'characters', {
+      get: () => own ?? main.characters,
+      set: (v) => {
+        own = v;
+        overrides++;
+      },
+    });
+    return node;
+  };
+  const same = instance('I2:1;1:1');
+  const different = instance('I3:1;1:1');
+  const nodes = [main, same, different];
+  const { result } = await pushOnce(
+    dir,
+    csv,
+    nodes.map((n) => liveEntry(n.id, 'label', 'Save')),
+    nodes,
+  );
+  assert.deepEqual(result.mutatedNodeIds, ['1:1', 'I2:1;1:1']);
+  assert.equal(overrides, 0); // the inherited text needs no override
+  // The third row wants another text than the component now gives, and that
+  // text is not the one the preview showed.
+  assert.deepEqual(result.failed, [
+    { id: 'I3:1;1:1', reason: 'stale', changed: ['text'] },
+  ]);
+});
+
+// ---------- Safety logic of the write script and the diff ----------
+
+test('emit: every font of a mixed-font layer is loaded before the text is written', async () => {
+  const dir = tempDir();
+  const csv = [
+    'Key,English,Status,Figma ID,Figma URL',
+    `k,New text,TODO:,1:1,${PREFIX}?node-id=1-1`,
+    '',
+  ].join('\n');
+  const { diff } = diffFor(dir, csv, [liveEntry('1:1', 'k', 'Old text')]);
+  const diffPath = join(dir, 'diff.json');
+  writeFileSync(diffPath, diff.stdout);
+  const outDir = join(dir, 'out');
+  run('emit-write-scripts.mjs', [diffPath, '--out-dir', outDir]);
+  const loaded = new Set();
+  const fonts = [
+    { family: 'Inter', style: 'Regular' },
+    { family: 'Inter', style: 'Bold' },
+  ];
+  const node = makeTextNode({ id: '1:1', name: 'k', characters: 'Old text' });
+  node.fontName = fonts[0];
+  node.getStyledTextSegments = () => fonts.map((fontName) => ({ fontName }));
+  let text = 'Old text';
+  Object.defineProperty(node, 'characters', {
+    get: () => text,
+    set: (v) => {
+      for (const f of fonts) {
+        if (!loaded.has(f.style)) {
+          throw new Error(
+            `Cannot write to node with unloaded font "${f.family} ${f.style}"`,
+          );
+        }
+      }
+      text = v;
+    },
+  });
+  const figma = makeMockFigma([node]);
+  figma.loadFontAsync = async (f) => {
+    loaded.add(f.style);
+  };
+  const script = readFileSync(join(outDir, 'write-batch-01.js'), 'utf8');
+  const result = await runWriteScript(script, figma);
+  assert.deepEqual(result.failed, []);
+  assert.equal(text, 'New text');
+});
+
+test('emit: a layer that is gone or no longer a text layer is not written', async () => {
+  const dir = tempDir();
+  const csv = [
+    'Key,English,Status,Figma ID,Figma URL',
+    `new_a,Text,TODO:,1:1,${PREFIX}?node-id=1-1`,
+    `new_b,Text,TODO:,1:2,${PREFIX}?node-id=1-2`,
+    '',
+  ].join('\n');
+  const frame = makeTextNode({ id: '1:1', name: 'a', characters: 'Text' });
+  frame.type = 'FRAME';
+  const gone = makeTextNode({ id: '1:2', name: 'b', characters: 'Text' });
+  gone.removed = true;
+  const { result } = await pushOnce(
+    dir,
+    csv,
+    [liveEntry('1:1', 'a', 'Text'), liveEntry('1:2', 'b', 'Text')],
+    [frame, gone],
+  );
+  assert.deepEqual(result.mutatedNodeIds, []);
+  assert.deepEqual(
+    result.failed.map((f) => [f.id, f.reason]),
+    [
+      ['1:1', 'missing-or-not-text'],
+      ['1:2', 'missing-or-not-text'],
+    ],
+  );
+  assert.deepEqual([frame.name, gone.name], ['a', 'b']);
+});
+
+test('diff: an empty English cell is held back unless --allow-empty is given', () => {
+  const dir = tempDir();
+  const csv = [
+    'Key,English,Status,Figma ID,Figma URL',
+    `k,,TODO:,1:1,${PREFIX}?node-id=1-1`,
+    '',
+  ].join('\n');
+  const live = [liveEntry('1:1', 'k', 'Keep me')];
+  const held = JSON.parse(diffFor(dir, csv, live).diff.stdout);
+  assert.deepEqual(held.updates, []);
+  assert.deepEqual(held.skipped, [{ nodeId: '1:1', reason: 'empty-english' }]);
+  const allowed = JSON.parse(
+    diffFor(dir, csv, live, ['--allow-empty']).diff.stdout,
+  );
+  assert.equal(allowed.updates[0].newText, '');
+});
+
+// ---------- Output through a pipe ----------
+
+// A reader that starts late, as a pager or a busy parent process does. On
+// macOS a process.exit() after a large write cuts the output at 64 KB.
+function viaSlowPipe(script, args) {
+  const r = spawnSync(
+    '/bin/sh',
+    [
+      '-c',
+      '"$@" | (sleep 0.5; cat)',
+      'sh',
+      process.execPath,
+      join(scriptsDir, script),
+      ...args,
+    ],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout;
+}
+
+test('output: a slow pipe gets every byte of the diff, the coverage summary, and the mark preview', () => {
+  const dir = tempDir();
+  const count = 1500;
+  const ids = Array.from({ length: count }, (_, i) => `1:${i + 1}`);
+  const csv = [
+    'Key,English,Status,Figma ID,Figma URL',
+    ...ids.map(
+      (id, i) =>
+        `key_${i},New text ${i},TODO:,${id},${PREFIX}?node-id=${id.replace(':', '-')}`,
+    ),
+    '',
+  ].join('\n');
+  const csvPath = join(dir, 'sync.csv');
+  writeFileSync(csvPath, csv);
+  const rowsPath = join(dir, 'rows.json');
+  writeFileSync(rowsPath, viaSlowPipe('parse-sync-csv.mjs', [csvPath]));
+  const livePath = join(dir, 'live.json');
+  writeFileSync(
+    livePath,
+    JSON.stringify(ids.map((id, i) => liveEntry(id, `key_${i}`, 'Old'))),
+  );
+  const diffText = viaSlowPipe('diff-live-rows.mjs', [rowsPath, livePath]);
+  assert.ok(diffText.length > 65536);
+  assert.equal(JSON.parse(diffText).updates.length, count);
+  const diffPath = join(dir, 'diff.json');
+  writeFileSync(diffPath, diffText);
+  const idsPath = join(dir, 'ids.json');
+  writeFileSync(idsPath, JSON.stringify(ids));
+  const mark = viaSlowPipe('mark-pushed-csv.mjs', [
+    csvPath,
+    '--ids-file',
+    idsPath,
+    '--diff',
+    diffPath,
+  ]);
+  assert.ok(mark.length > 65536);
+  assert.match(mark, /Dry run - no changes written[^\n]*\n$/);
+  // With one live entry, the summary lists nearly every ID as missing.
+  writeFileSync(livePath, JSON.stringify([liveEntry('1:1', 'key_0', 'Old')]));
+  const bigRows = join(dir, 'big-rows.json');
+  writeFileSync(bigRows, JSON.stringify(todoRows(9000)));
+  for (const [script, args] of [
+    ['check-live-coverage.mjs', [bigRows, livePath]],
+    ['finish-live-read.mjs', [bigRows, livePath, '-o', join(dir, 'm.json')]],
+  ]) {
+    const text = viaSlowPipe(script, args);
+    assert.ok(text.length > 65536, script);
+    assert.equal(JSON.parse(text).missing.todo.length, 8999, script);
+  }
 });

@@ -12,6 +12,7 @@
 // Output:
 // * JSON summary on stdout. Exit 0 when coverage passes, 1 when TODO IDs missing.
 // Version history:
+// * v1.2 - 2026-12-17 - Set process.exitCode instead of calling process.exit() after the JSON summary, so a piped reader gets all of it.
 // * v1.1 - 2026-12-02 - Generalized for use as a standalone skill: usage lines use <skill-dir> paths and generic file names.
 // * v1.0 - 2026-07-07 - Initial release.
 
@@ -33,6 +34,8 @@ Options:
   --require-all       Require Pulled and Pushed rows in live.json too (drift checks).
   --plan-missing DIR  When TODO IDs are missing, run plan-live-read for only those
                       IDs into DIR (supplemental chunks to read and merge).
+                      DIR must not hold result-NN.json files of an earlier
+                      read.
   --help, -h          Show this message.
 
 Exit codes:
@@ -105,46 +108,52 @@ if (coverage.ok) {
     `✅ Live coverage OK (${liveArr.length} entries, 0 TODO missing).`,
   );
   console.log(JSON.stringify(summary, null, 2));
-  process.exit(0);
+} else {
+  reportMissing();
 }
 
-console.error(
-  `❌ Live coverage incomplete: ${coverage.counts.todoMissing} TODO ID(s) missing from ${positionals[1]}.`,
-);
-if (coverage.counts.pulledMissing || coverage.counts.pushedMissing) {
+function reportMissing() {
   console.error(
-    `   Also missing: ${coverage.counts.pulledMissing} Pulled, ${coverage.counts.pushedMissing} Pushed.`,
+    `❌ Live coverage incomplete: ${coverage.counts.todoMissing} TODO ID(s) missing from ${positionals[1]}.`,
   );
-}
-
-if (opts['plan-missing'] && coverage.missing.todo.length > 0) {
-  const idsPath = join(opts['plan-missing'], 'missing-todo-ids.json');
-  mkdirSync(opts['plan-missing'], { recursive: true });
-  writeFileSync(idsPath, `${JSON.stringify(coverage.missing.todo, null, 2)}\n`);
-  const plan = spawnSync(
-    process.execPath,
-    [
-      join(here, 'plan-live-read.mjs'),
-      positionals[0],
-      '--ids',
-      idsPath,
-      '--out-dir',
-      opts['plan-missing'],
-    ],
-    { encoding: 'utf8' },
-  );
-  if (plan.status !== 0) {
-    console.error(plan.stderr || plan.stdout);
-    process.exit(plan.status ?? 2);
+  if (coverage.counts.pulledMissing || coverage.counts.pushedMissing) {
+    console.error(
+      `   Also missing: ${coverage.counts.pulledMissing} Pulled, ${coverage.counts.pushedMissing} Pushed.`,
+    );
   }
-  summary.supplementalPlan = opts['plan-missing'];
-  console.error(
-    `⚠️ Wrote supplemental read plan for ${coverage.missing.todo.length} TODO ID(s) in ${opts['plan-missing']}/`,
-  );
-}
 
-console.log(JSON.stringify(summary, null, 2));
-console.error(
-  '   Read the supplemental chunks (if any), merge into live.json, and re-run this check.',
-);
-process.exit(1);
+  if (opts['plan-missing'] && coverage.missing.todo.length > 0) {
+    const idsPath = join(opts['plan-missing'], 'missing-todo-ids.json');
+    mkdirSync(opts['plan-missing'], { recursive: true });
+    writeFileSync(
+      idsPath,
+      `${JSON.stringify(coverage.missing.todo, null, 2)}\n`,
+    );
+    const plan = spawnSync(
+      process.execPath,
+      [
+        join(here, 'plan-live-read.mjs'),
+        positionals[0],
+        '--ids',
+        idsPath,
+        '--out-dir',
+        opts['plan-missing'],
+      ],
+      { encoding: 'utf8' },
+    );
+    if (plan.status !== 0) {
+      console.error(plan.stderr || plan.stdout);
+      process.exit(plan.status ?? 2);
+    }
+    summary.supplementalPlan = opts['plan-missing'];
+    console.error(
+      `⚠️ Wrote supplemental read plan for ${coverage.missing.todo.length} TODO ID(s) in ${opts['plan-missing']}/`,
+    );
+  }
+
+  console.log(JSON.stringify(summary, null, 2));
+  console.error(
+    '   Read the supplemental chunks (if any), merge into live.json, and re-run this check.',
+  );
+  process.exitCode = 1;
+}

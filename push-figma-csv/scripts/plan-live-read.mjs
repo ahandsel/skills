@@ -5,18 +5,31 @@
 // * Purpose: Plan chunked live Figma reads from parse-sync-csv output so every
 //   required node ID is looked up before diffing. Writes a manifest, per-chunk ID
 //   lists, and verbatim use_figma read scripts (canonical recipe from the skill).
+// * Reused folder: the script first deletes its own chunk-NN-ids.json and read-chunk-NN.js
+//   files from an earlier plan, and no other file. It refuses a folder that holds
+//   result-NN.json files, because finish-live-read.mjs would merge those old live values
+//   into the new run; the agent saved them, so this script never deletes them.
 // Usage:
 //   node <skill-dir>/scripts/plan-live-read.mjs rows.json --out-dir live-chunks
 //   node <skill-dir>/scripts/plan-live-read.mjs rows.json --ids missing.json --out-dir live-chunks-extra
 //   node <skill-dir>/scripts/plan-live-read.mjs --help
 // Output:
 // * manifest.json plus chunk-NN-ids.json and read-chunk-NN.js under --out-dir.
-// * Summary on stderr. Exit 0 when at least one chunk is written, 1 when no IDs.
+// * Summary on stderr. Exit 0 when at least one chunk is written, 1 when there are no IDs or when --out-dir holds results of an earlier read.
 // Version history:
+// * v1.2 - 2026-12-17 - Refuse an --out-dir that holds result-NN.json files of an earlier read, and delete the script's own files of an earlier plan before writing.
 // * v1.1 - 2026-12-02 - Generalized for use as a standalone skill: usage lines use <skill-dir> paths and generic file names.
 // * v1.0 - 2026-07-07 - Initial release.
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { LIVE_READ_CHUNK_SIZE, buildLiveReadScript, chunkIds } from './lib.mjs';
 
@@ -28,6 +41,10 @@ every chunk; pass each read-chunk-NN.js script verbatim to use_figma.
 
 Options:
   --out-dir DIR     Required. Directory for manifest, ID lists, and read scripts.
+                    Files of an earlier plan (chunk-NN-ids.json and
+                    read-chunk-NN.js) are deleted first. A folder that holds
+                    result-NN.json files is refused, because those live
+                    values are from an earlier read.
   --chunk-size N    IDs per chunk (default ${LIVE_READ_CHUNK_SIZE}).
   --status SCOPE    Which rows to include: todo (default) or all.
   --ids FILE        JSON array of node IDs (supplemental read). When set, rows.json
@@ -36,7 +53,8 @@ Options:
 
 Exit codes:
   0  Success - one or more chunks written.
-  1  No IDs to read.
+  1  No IDs to read, or --out-dir holds result-NN.json files of an earlier
+     read.
   2  Invalid arguments or unreadable input.`;
 
 let opts;
@@ -121,6 +139,21 @@ if (ids.length === 0) {
   process.exit(1);
 }
 
+// Files of an earlier run in the same folder must not feed this one: an old
+// result would win over a fresh one in the merge.
+const present = existsSync(outDir) ? readdirSync(outDir) : [];
+const oldResults = present.filter((f) => /^result-\d+\.json$/.test(f));
+if (oldResults.length > 0) {
+  console.error(
+    `❌ ${outDir} holds ${oldResults.length} result file(s) of an earlier live read (${oldResults.join(', ')}), which would be merged into this run. Nothing was written. Pass a new --out-dir, or delete those files first.`,
+  );
+  process.exit(1);
+}
+for (const f of present) {
+  if (/^(chunk-\d+-ids\.json|read-chunk-\d+\.js)$/.test(f)) {
+    rmSync(join(outDir, f));
+  }
+}
 mkdirSync(outDir, { recursive: true });
 const chunks = chunkIds(ids, chunkSize);
 const manifestChunks = [];
