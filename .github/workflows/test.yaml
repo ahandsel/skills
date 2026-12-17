@@ -50,11 +50,16 @@ jobs:
         with:
           node-version-file: '.node-version'
 
-      # Step 4: Install the skills-ref runtime dependency from its own lockfile
+      # Step 4: Install the lint tooling
+      # An audit-pr-comments test runs markdownlint-cli2, and it is skipped when the package is missing.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Step 5: Install the skills-ref runtime dependency from its own lockfile
       - name: Install skills-ref dependencies
         run: npm ci --prefix skills-ref
 
-      # Step 5: Validate every skill, and report all failures before failing the step
+      # Step 6: Validate every skill, and report all failures before failing the step
       - name: Validate skills
         run: |
           status=0
@@ -63,11 +68,11 @@ jobs:
           done
           exit "${status}"
 
-      # Step 6: Generate the German locale
+      # Step 7: Generate the German locale
       # An ai-commit test needs Git to print German messages, and it fails in CI when no such locale exists.
       - name: Generate the German locale
         run: sudo localedef -i de_DE -f UTF-8 de_DE.UTF-8
 
-      # Step 7: Run every bundled test
+      # Step 8: Run every bundled test
       - name: Run tests
         run: pnpm test
