@@ -71,7 +71,7 @@ Exit codes:
 
 * `0` - every audited script passes.
 * `1` - at least one warning or failure was found.
-* `2` - configuration error (not a git checkout, no scripts found, or an unreadable file).
+* `2` - configuration error (not a git checkout, no scripts found, an unreadable file, or a path that is not a file).
 
 
 ## Workflow
@@ -114,7 +114,7 @@ Confirm a flagged finding by reading the file before acting on it.
 The checks are anchored, so a keyword in a TODO comment or in code does not satisfy them.
 
 * **Language.**
-  Reads the file extension and shebang.
+  Reads the file extension and the shebang, and no other text on the first line.
   `.py` or a `python` shebang fails.
   `.mjs` and zsh pass.
   `.js`, `.cjs`, and non-zsh shells warn.
@@ -183,6 +183,8 @@ Behavior:
   Names with non-ASCII characters are discovered too.
 * Skips a tracked script that is deleted in the working tree, with a ⚠️ warning, and exits `2` when a file it audits cannot be read.
 * With file arguments, audits exactly those paths, skipping anything that is not a recognized script.
+  A relative path is read from the current folder first, and then from the repository root, with a ⚠️ note that names the file.
+  A path that is not a file stops the run with exit `2`, so a typo never passes.
 * Runs four checks per file (language, `--help`, notes section, and status emojis), as described in [What each check looks for](#what-each-check-looks-for), and rolls them up into one verdict, where `fail` beats `warn` beats `ok`.
 * Prints a human-readable report by default, or a JSON array with `--json`.
 * Exits `0` when everything passes, `1` when any warning or failure is found, and `2` on a configuration error.

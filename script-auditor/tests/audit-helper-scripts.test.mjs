@@ -1,12 +1,15 @@
 // audit-helper-scripts.test.mjs notes
 // General notes:
 // * Purpose: Real-git fixture tests for audit-helper-scripts.mjs: discovery, --exclude, verdicts,
-//   exit codes, and the anchored notes, --help, and status emoji checks.
+//   exit codes, the anchored notes, --help, and status emoji checks, path resolution, the language
+//   check, and large inputs and reports.
 // Usage:
 //   node --test '<skill-dir>/tests/*.test.mjs'
 // Output:
 // * node:test results; each test creates and removes its own temporary git repository.
 // Version history:
+// * v1.3 - 2026-12-17 - Add tests for relative paths, --repo-root, a path that is not a file, the
+//   language check, a file list over 1 MB, and a large report in a pipe.
 // * v1.2 - 2026-12-08 - Add tests for the anchored checks: a TODO-only script and keyword-only
 //   scripts fail, compliant .mjs, zsh, and node:util parseArgs scripts pass, and a variation
 //   selector alone is not a status emoji.
@@ -19,12 +22,13 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -330,4 +334,128 @@ test('a sourced zsh library is exempt from --help, and an emoji in a comment is 
     notes: 'ok',
     emoji: 'warn',
   });
+});
+
+// Run the auditor from any folder, and return the raw result.
+function runFrom(cwd, ...args) {
+  return spawnSync(process.execPath, [AUDITOR, ...args], {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+}
+
+test('a relative path is read from the current folder before the repository root', () => {
+  const root = makeRepo({
+    'scripts/same.mjs': COMPLIANT,
+    'pkg/scripts/same.mjs': TODO_ONLY,
+    'scripts/only-root.mjs': COMPLIANT,
+  });
+  const here = join(root, 'pkg');
+  const both = runFrom(here, '--json', 'scripts/same.mjs');
+  assert.equal(both.status, 1);
+  assert.match(JSON.parse(both.stdout)[0].path, /pkg\/scripts\/same\.mjs$/);
+  assert.equal(both.stderr, '');
+
+  const fallback = runFrom(here, '--json', 'scripts/only-root.mjs');
+  assert.equal(fallback.status, 0);
+  assert.match(fallback.stderr, /repository root: .*scripts\/only-root\.mjs/);
+});
+
+test('--repo-root audits another repository, as an absolute or a relative path', () => {
+  const root = makeRepo({ 'scripts/good.mjs': COMPLIANT });
+  const elsewhere = makeRepo({ 'README.md': 'x\n' });
+  for (const args of [
+    ['--repo-root', root],
+    ['--repo-root', relative(realpathSync(elsewhere), realpathSync(root))],
+  ]) {
+    const result = runFrom(elsewhere, ...args);
+    assert.equal(result.stderr, '');
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /✅ scripts\/good\.mjs/);
+  }
+  const missing = runFrom(elsewhere, '--repo-root', join(root, 'nope'));
+  assert.equal(missing.status, 2);
+});
+
+test('a path that is not a file exits 2, even next to a good one', () => {
+  const root = makeRepo({ 'scripts/good.mjs': COMPLIANT });
+  for (const bad of ['scripts/typo.mjs', 'scripts']) {
+    const result = runFrom(root, 'scripts/good.mjs', bad);
+    assert.equal(result.status, 2, bad);
+    assert.match(result.stderr, /❌ not a file: /);
+    assert.equal(result.stdout, '');
+  }
+});
+
+test('the language comes from the extension and a shebang, not from a first-line comment', () => {
+  const body = COMPLIANT.split('\n').slice(1).join('\n');
+  const root = makeRepo({
+    'scripts/port.mjs': `// port.mjs notes: replaces the python version\n${body}`,
+    'scripts/plain.sh': '# runs under zsh or bash\necho "✅ ok"\n',
+    'scripts/tool.sh': '#!/usr/bin/env python3\nprint("ok")\n',
+    'scripts/old.js': COMPLIANT,
+    'scripts/old.cjs': COMPLIANT,
+    'scripts/run.bash': 'echo "✅ ok"\n',
+    'scripts/run.sh': '#!/bin/bash\necho "✅ ok"\n',
+  });
+  const { results } = audit(root);
+  const language = (name) => results[`scripts/${name}`].checks.language;
+  assert.equal(language('port.mjs').status, 'ok');
+  assert.equal(language('tool.sh').status, 'fail');
+  assert.match(language('plain.sh').note, /no zsh shebang/);
+  for (const name of ['old.js', 'old.cjs']) {
+    assert.equal(language(name).status, 'warn');
+    assert.match(language(name).note, /\.mjs/);
+  }
+  for (const name of ['run.bash', 'run.sh']) {
+    assert.equal(language(name).status, 'warn');
+    assert.match(language(name).note, /default is zsh/);
+  }
+});
+
+test('a script that only mentions source in its notes still needs --help', () => {
+  const root = makeRepo({
+    'scripts/tool.zsh': COMPLIANT_ZSH.replace(
+      '# * Purpose: A compliant zsh fixture.',
+      '# * Purpose: Lists every data source file.',
+    ).replace(/case[\s\S]*esac\n/, ''),
+  });
+  const { results } = audit(root);
+  assert.equal(results['scripts/tool.zsh'].checks.help.status, 'fail');
+});
+
+test('a tracked file list over 1 MB is read in full', () => {
+  const root = makeRepo({ 'scripts/good.mjs': COMPLIANT });
+  const blob = spawnSync('git', ['hash-object', '-w', 'scripts/good.mjs'], {
+    cwd: root,
+    encoding: 'utf8',
+  }).stdout.trim();
+  const entries = Array.from(
+    { length: 16000 },
+    (_, i) => `100644 ${blob}\tdata/${'x'.repeat(70)}-${i}.txt`,
+  );
+  const added = spawnSync('git', ['update-index', '--index-info'], {
+    cwd: root,
+    input: `${entries.join('\n')}\n`,
+  });
+  assert.equal(added.status, 0);
+  const { status, verdicts, stderr } = audit(root);
+  assert.equal(stderr, '');
+  assert.equal(status, 0);
+  assert.deepEqual(verdicts, { 'scripts/good.mjs': 'ok' });
+});
+
+test('a large report reaches a slow reader in full', () => {
+  const files = Object.fromEntries(
+    Array.from({ length: 400 }, (_, i) => [`scripts/s${i}.mjs`, TODO_ONLY]),
+  );
+  const root = makeRepo(files);
+  const result = spawnSync(
+    'sh',
+    ['-c', '"$1" "$2" | { sleep 1; cat; }', 'sh', process.execPath, AUDITOR],
+    { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  );
+  assert.ok(result.stdout.length > 100000);
+  assert.match(result.stdout, /result:findings\n$/);
 });
