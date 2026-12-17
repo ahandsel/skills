@@ -9,17 +9,19 @@
 // * Pulled and Pushed rows that are not in live.json (the default live-read plan reads TODO rows only) get no drift check; they are counted as driftUnchecked instead of reported as missing.
 // * Target file: the diff and the preview carry the fileKey and URL from rows.json. A branch keeps its main file's node IDs, so without them the previews of a main file and of its branch are identical and the user cannot see a wrong target.
 // * csvRows records the Key and English of every TODO row as they were compared. mark-pushed-csv.mjs checks the CSV against it, so a row that was edited after the diff is not marked Pushed.
+// * pushId is a new random ID for every diff. The write scripts return it with their results, and mark-pushed-csv.mjs accepts a write result only when its pushId equals the one in the diff, so a result saved by an earlier push can never mark a row that was edited since.
 // * Comparison is byte-exact, which is the point: whether a cell equals the live layer text must never be judged by eye.
 // Usage:
 //   node <skill-dir>/scripts/diff-live-rows.mjs rows.json live.json
 //   node <skill-dir>/scripts/diff-live-rows.mjs rows.json live.json --markdown
 //   node <skill-dir>/scripts/diff-live-rows.mjs --help
 // Output:
-// * Default: JSON on stdout: { fileKey, urlPrefix, counts, updates, noops, conflicts, skipped, drift, csvRows }, where csvRows maps each TODO node ID to { key, english } and counts.driftUnchecked is the number of non-TODO rows that were not read. Feed this to emit-write-scripts.mjs, and pass it to mark-pushed-csv.mjs --diff so the no-op rows are marked Pushed.
+// * Default: JSON on stdout: { pushId, fileKey, urlPrefix, counts, updates, noops, conflicts, skipped, drift, csvRows }, where csvRows maps each TODO node ID to { key, english } and counts.driftUnchecked is the number of non-TODO rows that were not read. Feed this to emit-write-scripts.mjs, and pass it to mark-pushed-csv.mjs --diff so the no-op rows are marked Pushed.
 // * With --markdown: a human confirmation preview (target file, diff table, counts, conflict, skipped, and drift details) instead of JSON.
 // * A warning on stderr when live entries carry no visibility data (a live read planned before visibility was read), because hidden layers were then not checked.
 // * Exit codes: 0 success (even with zero updates), 1 incomplete live coverage, 2 invalid arguments or malformed input.
 // Version history:
+// * v1.7 - 2026-12-17 - Give every diff a random pushId, so mark-pushed-csv.mjs can refuse a write result of another push.
 // * v1.6 - 2026-12-17 - Name the target file key and URL in the diff and at the top of the preview; record the compared Key and English of every TODO row in csvRows; do not call process.exit() after the JSON, so a piped reader gets all of it.
 // * v1.5 - 2026-12-08 - Hold back a TODO row whose layer is now named a skip marker or is hidden as a conflict instead of renaming or writing it; label the preview's old values as the current Figma values; skip the name drift check for an empty Key.
 // * v1.4 - 2026-12-08 - Hold back an empty Key (no rename to an empty name), and skip the drift check for Pulled and Pushed rows that were not read instead of reporting them as missing.
@@ -28,6 +30,7 @@
 // * v1.1 - 2026-07-07 - Refuse to diff when TODO rows are missing from live.json (not-in-live-read guard).
 // * v1.0 - 2026-07-03 - Initial release.
 
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { SKIP_MARKERS, checkLiveCoverage, parseLiveArray } from './lib.mjs';
 
@@ -47,7 +50,9 @@ live.json  The JSON returned by the read-only use_figma script, saved verbatim:
 
 The output names the Figma file that the push writes to (fileKey and URL, from
 rows.json), and csvRows records the Key and English of every TODO row, so
-mark-pushed-csv.mjs can tell when the CSV was edited after this diff.
+mark-pushed-csv.mjs can tell when the CSV was edited after this diff. pushId is
+new in every run: the write scripts return it, and mark-pushed-csv.mjs refuses
+a write result whose pushId is not the one in the diff.
 
 Classifies every CSV row against the live state:
   updates  TODO rows whose text and/or name differ (grouped later by page).
@@ -324,6 +329,7 @@ if (markdown) {
   console.log(
     JSON.stringify(
       {
+        pushId: randomUUID(),
         fileKey,
         urlPrefix,
         counts,

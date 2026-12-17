@@ -13,6 +13,7 @@
 // * Summary line on stderr. Exit codes: 0 success, 1 CSV validation failure (bad header, invalid or duplicate Figma IDs, malformed quoting, a TODO row whose Figma URL names another layer than its Figma ID, or rows that name more than one Figma file), 2 invalid arguments or unreadable file.
 // * One file per CSV: every row's Figma URL must give the same file key, where a branch URL's branch key counts as its own file key. A CSV that mixes files (for example, the main file and its branch, which keep the same node IDs) exits 1, because the push targets a single fileKey and would write the other file's rows into the wrong file.
 // Version history:
+// * v1.7 - 2026-12-17 - Print every validation error through a pipe before exiting, instead of only the first 64 KB on macOS.
 // * v1.6 - 2026-12-17 - Exit 1 when a TODO row's Figma URL names another layer than its Figma ID, for example after the Figma ID column was sorted on its own; the push used to write such a row to the wrong layer.
 // * v1.5 - 2026-12-08 - Exit 1 when the rows give more than one Figma file key (a branch key counts as its own file key), instead of pushing every row into the first row's file.
 // * v1.4 - 2026-12-02 - Generalized for use as a standalone skill: usage lines use <skill-dir> paths and generic file names.
@@ -23,7 +24,12 @@
 
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { extractFileKey, parseSyncCsv, urlPrefixOf } from './lib.mjs';
+import {
+  exitAfterOutput,
+  extractFileKey,
+  parseSyncCsv,
+  urlPrefixOf,
+} from './lib.mjs';
 
 const USAGE = `Usage: node <skill-dir>/scripts/parse-sync-csv.mjs <csv-file>
 
@@ -94,7 +100,7 @@ if (csv.errors.length > 0) {
   console.error(
     `❌ ${csvPath} failed validation - fix the file (or re-pull it) before pushing.`,
   );
-  process.exit(1);
+  await exitAfterOutput(1);
 }
 for (const w of csv.warnings) {
   console.error(`⚠️ ${csvPath}:${w.line}: ${w.message}`);
@@ -124,7 +130,7 @@ if (rowsByFileKey.size > 1) {
   console.error(
     '❌ A push writes to one file only. Re-pull the CSV from one file, or refresh it from the file to keep with refresh-csv.mjs --url <the URL of that file>, which moves every row to it.',
   );
-  process.exit(1);
+  await exitAfterOutput(1);
 }
 
 const urlPrefix = csv.rows.map((r) => urlPrefixOf(r.url)).find(Boolean) ?? null;

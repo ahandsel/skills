@@ -6,6 +6,7 @@
 // Output:
 // * Standard node:test runner output; exit code 0 when all tests pass, 1 otherwise.
 // Version history:
+// * v1.9 - 2026-12-17 - Cover the push ID that ties a write result to its diff, and long error lists through a pipe.
 // * v1.8 - 2026-12-17 - Cover a CSV row edited after the diff, the --diff that --ids-file now needs, a Figma ID that names another layer than its URL, reused working folders, the target file in the preview, the diff, and the write scripts, automatic layer names, a component and its instance in one push, aborted batches, the --ids subset, fonts of every text segment, and output through a pipe.
 // * v1.7 - 2026-12-08 - Cover the one-file-per-CSV refusal, skip-marker and hidden conflicts, the visibility field of the live read, the preview's current-Figma labels, no-op rows marked Pushed with --diff, CRLF record terminators, the 45,000-character script budget, and page names with line breaks.
 // * v1.6 - 2026-12-08 - Cover branch-URL file keys, the UTF-8 BOM header, CRLF cells, unread Pulled rows, the empty Key, nested instance text, the stale guard, partial writes of variable-bound rows, and copy coverage by English text, and fix the documented run command.
@@ -38,6 +39,7 @@ const fixturesDir = join(here, '..', 'fixtures');
 const syncFixture = join(fixturesDir, 'sample-sync.csv');
 const liveFixture = join(fixturesDir, 'sample-live.json');
 const FILE_KEY = 'AbCdEf123'; // the file that the fixtures point at
+const PUSH_ID = 'test-push'; // for a diff written by hand
 
 function run(script, args) {
   const r = spawnSync(process.execPath, [join(scriptsDir, script), ...args], {
@@ -384,6 +386,7 @@ test('emit: a rejected write never reaches mutatedNodeIds', async () => {
     diffPath,
     JSON.stringify({
       fileKey: FILE_KEY,
+      pushId: PUSH_ID,
       updates: [
         update('50:1', 'new_key', 'new text'),
         update('50:2', null, 'new text'),
@@ -437,6 +440,7 @@ test('emit: a descendant ID on an unloaded page resolves via page.loadAsync', as
     diffPath,
     JSON.stringify({
       fileKey: FILE_KEY,
+      pushId: PUSH_ID,
       updates: [
         {
           nodeId: fullId,
@@ -500,7 +504,10 @@ test('emit: batches cap at 60 nodes and stay page-agnostic', () => {
     mixedFonts: false,
     instanceChild: false,
   }));
-  writeFileSync(diffPath, JSON.stringify({ fileKey: FILE_KEY, updates }));
+  writeFileSync(
+    diffPath,
+    JSON.stringify({ fileKey: FILE_KEY, pushId: PUSH_ID, updates }),
+  );
   const outDir = join(dir, 'out');
   const { code, stdout } = run('emit-write-scripts.mjs', [
     diffPath,
@@ -526,6 +533,7 @@ test('emit: refuses to blank a layer without --allow-empty', async () => {
     diffPath,
     JSON.stringify({
       fileKey: FILE_KEY,
+      pushId: PUSH_ID,
       updates: [
         {
           nodeId: '30:1',
@@ -697,7 +705,7 @@ test('mark-pushed: --ids-file with a saved write result equals --ids', () => {
   const dir = tempDir();
   const viaIds = join(dir, 'via-ids.csv');
   const viaFile = join(dir, 'via-file.csv');
-  const { diffPath } = makeDiff(dir);
+  const { diffPath, diff } = makeDiff(dir);
   copyFileSync(syncFixture, viaIds);
   copyFileSync(syncFixture, viaFile);
   const byIds = run('mark-pushed-csv.mjs', [
@@ -715,6 +723,7 @@ test('mark-pushed: --ids-file with a saved write result equals --ids', () => {
     resultPath,
     JSON.stringify({
       csOk: true,
+      pushId: diff.pushId,
       mutatedNodeIds: ['10:1', '10:3'],
       failed: [{ id: '10:6', reason: 'rename-rejected' }],
     }),
@@ -1135,6 +1144,7 @@ test('emit: a layer edited after the live read is reported stale and left untouc
     diffPath,
     JSON.stringify({
       fileKey: FILE_KEY,
+      pushId: PUSH_ID,
       updates: [update('70:1'), update('70:2'), update('70:3')],
       noops: [],
       csvRows: {
@@ -1430,6 +1440,7 @@ test('mark-pushed: --diff marks no-op TODO rows Pushed, including an empty-Key n
     resultPath,
     JSON.stringify({
       csOk: true,
+      pushId: JSON.parse(diff.stdout).pushId,
       mutatedNodeIds: ['10:1'],
       partial: [],
       failed: [{ id: '10:9', reason: 'stale', changed: ['text'] }],
@@ -1518,7 +1529,10 @@ test('emit: every write script stays within the 45,000-character budget for long
     mixedFonts: false,
     instanceChild: false,
   }));
-  writeFileSync(diffPath, JSON.stringify({ fileKey: FILE_KEY, updates }));
+  writeFileSync(
+    diffPath,
+    JSON.stringify({ fileKey: FILE_KEY, pushId: PUSH_ID, updates }),
+  );
   const outDir = join(dir, 'out');
   const { code, stderr } = run('emit-write-scripts.mjs', [
     diffPath,
@@ -1553,6 +1567,7 @@ test('emit: refuses one update too long for a single write script', () => {
     diffPath,
     JSON.stringify({
       fileKey: FILE_KEY,
+      pushId: PUSH_ID,
       updates: [
         {
           nodeId: '81:1',
@@ -1605,7 +1620,10 @@ test('emit: a page name with a line break cannot break out of the comment', asyn
     mixedFonts: false,
     instanceChild: false,
   }));
-  writeFileSync(diffPath, JSON.stringify({ fileKey: FILE_KEY, updates }));
+  writeFileSync(
+    diffPath,
+    JSON.stringify({ fileKey: FILE_KEY, pushId: PUSH_ID, updates }),
+  );
   const outDir = join(dir, 'out');
   const emit = run('emit-write-scripts.mjs', [diffPath, '--out-dir', outDir]);
   assert.equal(emit.code, 0, emit.stderr);
@@ -1726,7 +1744,12 @@ test('mark-pushed: write results need the diff they came from', () => {
   const save = (ids) =>
     writeFileSync(
       resultPath,
-      JSON.stringify({ csOk: true, mutatedNodeIds: ids, failed: [] }),
+      JSON.stringify({
+        csOk: true,
+        pushId: diff.pushId,
+        mutatedNodeIds: ids,
+        failed: [],
+      }),
     );
   save(['10:1']);
   const mark = (...extra) =>
@@ -1756,6 +1779,100 @@ test('mark-pushed: write results need the diff they came from', () => {
   assert.match(other.stderr, /10:1 \(line \d+\) is not in .*other-diff\.json/);
   assert.equal(readFileSync(file, 'utf8'), before);
   assert.equal(mark('--diff', diffPath).code, 0);
+});
+
+test('mark-pushed: a result of an earlier push never marks a row that was edited since', async () => {
+  const dir = tempDir();
+  const csv = (text) =>
+    [
+      'Key,English,Status,Figma ID,Figma URL',
+      `k1,${text},TODO:,1:1,${PREFIX}?node-id=1-1`,
+      '',
+    ].join('\n');
+  const node = makeTextNode({ id: '1:1', name: 'k1', characters: 'Old' });
+  const first = await pushOnce(
+    dir,
+    csv('New'),
+    [liveEntry('1:1', 'k1', 'Old')],
+    [node],
+  );
+  assert.equal(node.characters, 'New');
+  const firstDiff = JSON.parse(readFileSync(first.diffPath, 'utf8'));
+  assert.equal(first.result.pushId, firstDiff.pushId);
+  // The user revises the row, and the next push is diffed but not written yet.
+  const again = tempDir();
+  const { csvPath, diff } = diffFor(again, csv('Newer'), [
+    liveEntry('1:1', 'k1', 'New'),
+  ]);
+  const diffPath = join(again, 'diff.json');
+  writeFileSync(diffPath, diff.stdout);
+  assert.notEqual(JSON.parse(diff.stdout).pushId, firstDiff.pushId);
+  const mark = (resultPath) =>
+    run('mark-pushed-csv.mjs', [
+      csvPath,
+      '--ids-file',
+      resultPath,
+      '--diff',
+      diffPath,
+      '--write',
+    ]);
+  const stale = mark(first.resultPath);
+  assert.equal(stale.code, 1);
+  assert.match(stale.stderr, /result-01\.json is the result of another push/);
+  assert.match(stale.stderr, /Nothing was written/);
+  // A result from a version without the ID is refused too.
+  const noIdPath = join(again, 'no-id.json');
+  const { pushId, ...noId } = first.result;
+  assert.ok(pushId);
+  writeFileSync(noIdPath, JSON.stringify(noId));
+  const unknown = mark(noIdPath);
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.stderr, /no-id\.json has no "pushId"/);
+  assert.equal(readFileSync(csvPath, 'utf8'), csv('Newer'));
+  // A plain ID array names no push: it is accepted, with a warning.
+  const listPath = join(again, 'ids.json');
+  writeFileSync(listPath, JSON.stringify(['1:1']));
+  const list = mark(listPath);
+  assert.equal(list.code, 0, list.stderr);
+  assert.match(list.stdout, /ids\.json is a plain ID list/);
+});
+
+test('emit and mark-pushed: a diff without a push ID is refused', () => {
+  const dir = tempDir();
+  const { diff } = makeDiff(dir);
+  const { pushId, ...older } = diff;
+  assert.ok(pushId);
+  const oldDiff = join(dir, 'old-diff.json');
+  writeFileSync(oldDiff, JSON.stringify(older));
+  const outDir = join(dir, 'out');
+  const emit = run('emit-write-scripts.mjs', [oldDiff, '--out-dir', outDir]);
+  assert.equal(emit.code, 2);
+  assert.match(emit.stderr, /has no "pushId"/);
+  assert.equal(existsSync(outDir), false);
+  const file = join(dir, 'sync.csv');
+  copyFileSync(syncFixture, file);
+  const mark = run('mark-pushed-csv.mjs', [file, '--diff', oldDiff, '--write']);
+  assert.equal(mark.code, 2);
+  assert.match(mark.stderr, /older diff-live-rows\.mjs/);
+  assert.equal(readFileSync(file, 'utf8'), readFileSync(syncFixture, 'utf8'));
+});
+
+test('emit: a slip in the push ID aborts the batch before any write', async () => {
+  const dir = tempDir();
+  const { diffPath, diff } = makeDiff(dir);
+  const outDir = join(dir, 'out');
+  run('emit-write-scripts.mjs', [diffPath, '--out-dir', outDir]);
+  const script = readFileSync(join(outDir, 'write-batch-01.js'), 'utf8');
+  const slipped = script.replace(diff.pushId, `${diff.pushId.slice(0, -1)}_`);
+  assert.notEqual(slipped, script);
+  const node = makeTextNode({
+    id: '10:1',
+    name: 'Button label',
+    characters: 'Add item',
+  });
+  const result = await runWriteScript(slipped, makeMockFigma([node]));
+  assert.equal(result.csOk, false);
+  assert.equal(node.characters, 'Add item');
 });
 
 test('mark-pushed: --ids without --diff says that the rows were not compared', () => {
@@ -1893,7 +2010,10 @@ test('emit: --ids writes only the confirmed rows, and no older batch survives in
     mixedFonts: false,
     instanceChild: false,
   }));
-  writeFileSync(diffPath, JSON.stringify({ fileKey: FILE_KEY, updates }));
+  writeFileSync(
+    diffPath,
+    JSON.stringify({ fileKey: FILE_KEY, pushId: PUSH_ID, updates }),
+  );
   const outDir = join(dir, 'out');
   const all = run('emit-write-scripts.mjs', [diffPath, '--out-dir', outDir]);
   assert.equal(all.code, 0, all.stderr);
@@ -2197,12 +2317,12 @@ test('diff: an empty English cell is held back unless --allow-empty is given', (
 
 // A reader that starts late, as a pager or a busy parent process does. On
 // macOS a process.exit() after a large write cuts the output at 64 KB.
-function viaSlowPipe(script, args) {
+function viaSlowPipe(script, args, redirect = '') {
   const r = spawnSync(
     '/bin/sh',
     [
       '-c',
-      '"$@" | (sleep 0.5; cat)',
+      `"$@" ${redirect} | (sleep 0.5; cat)`,
       'sh',
       process.execPath,
       join(scriptsDir, script),
@@ -2262,5 +2382,51 @@ test('output: a slow pipe gets every byte of the diff, the coverage summary, and
     const text = viaSlowPipe(script, args);
     assert.ok(text.length > 65536, script);
     assert.equal(JSON.parse(text).missing.todo.length, 8999, script);
+  }
+});
+
+test('output: a slow pipe gets every error before an error exit', () => {
+  const dir = tempDir();
+  const count = 2000;
+  const rows = (id) =>
+    [
+      'Key,English,Status,Figma ID,Figma URL',
+      ...Array.from(
+        { length: count },
+        (_, i) => `key_${i},Text ${i},TODO:,${id(i)},${PREFIX}?node-id=1-${i}`,
+      ),
+      '',
+    ].join('\n');
+  const badPath = join(dir, 'bad.csv');
+  writeFileSync(
+    badPath,
+    rows((i) => `bad ${i}`),
+  );
+  const goodPath = join(dir, 'good.csv');
+  writeFileSync(
+    goodPath,
+    rows((i) => `1:${i}`),
+  );
+  const idsPath = join(dir, 'ids.json');
+  writeFileSync(
+    idsPath,
+    JSON.stringify(Array.from({ length: count }, (_, i) => `9:${i}`)),
+  );
+  const { diffPath } = makeDiff(dir);
+  const cases = [
+    ['parse-sync-csv.mjs', [badPath], /failed validation/],
+    ['mark-pushed-csv.mjs', [badPath, '--ids', '1:1'], /nothing was written/],
+    [
+      'mark-pushed-csv.mjs',
+      [goodPath, '--ids-file', idsPath, '--diff', diffPath],
+      /Nothing was written/,
+    ],
+  ];
+  for (const [script, args, last] of cases) {
+    assert.equal(run(script, args).code, 1, script);
+    const text = viaSlowPipe(script, args, '2>&1');
+    assert.ok(text.length > 65536, script);
+    assert.ok(text.match(/^❌ /gm).length > count, script);
+    assert.match(text.trimEnd().split('\n').at(-1), last, script);
   }
 });
