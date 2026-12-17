@@ -9,6 +9,7 @@
 // Output:
 // * Exports parsing and encoding helpers for the sibling scripts. Running the file directly prints a short notice and exits 0.
 // Version history:
+// * v1.8 - 2026-12-17 - Add exitAfterOutput, so a script that stops with an error prints its whole list through a pipe first.
 // * v1.7 - 2026-12-17 - parseSyncCsv reports a TODO row whose Figma URL names another layer than its Figma ID as an error instead of a warning; add isFigmaFileUrl and countMismatch, which build-csv.mjs and refresh-csv.mjs use to check --url and a payload's count.
 // * v1.6 - 2026-12-08 - Add lineEndingOf so a rewrite keeps the file's record terminator (CRLF or LF); --help prints the usage notice.
 // * v1.5 - 2026-12-08 - extractFileKey returns the branch key for a /design/<fileKey>/branch/<branchKey>/ URL; parseCsv skips a leading UTF-8 BOM (kept in the header record's raw text) and reads a CRLF line break inside a quoted cell as LF; add sourcePathOf for the source file that records the root node; normalizeRows warns about a duplicate ID only when the two entries differ, so a by-ID fetch and a root scan can be passed together.
@@ -33,6 +34,23 @@ export const NODE_ID_RE = /^I?\d+:\d+(;\d+:\d+)*$/;
  * Matched exactly (after trimming); other brace-wrapped names are pulled.
  */
 export const SKIP_MARKERS = ['{skip}', '{userInput}'];
+
+// Exit once everything printed so far has reached the reader. A bare
+// process.exit() drops the part of a long list that a pipe has not taken yet,
+// which cut the output at 64 KB on macOS. Always await it: the script goes on
+// until the output is written.
+export async function exitAfterOutput(code) {
+  await Promise.all(
+    [process.stdout, process.stderr].map(
+      (stream) =>
+        new Promise((done) => {
+          stream.once('error', done); // the reader closed the pipe
+          stream.write('', done);
+        }),
+    ),
+  );
+  process.exit(code);
+}
 
 /** Error thrown by parseCsv with a 1-based `line` property. */
 export class CsvError extends Error {
