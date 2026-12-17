@@ -6,6 +6,7 @@
 // Output:
 // * Standard node:test runner output; exit code 0 when all tests pass, 1 otherwise.
 // Version history:
+// * v1.1 - 2026-12-17 - Cover a second supplemental plan beside a folder that holds results.
 // * v1.0 - 2026-12-08 - Initial release.
 
 import { test } from 'node:test';
@@ -132,4 +133,26 @@ test('finish-live-read: exits 2 without -o or without a chunk file', () => {
     run('finish-live-read.mjs', [rowsPath, '-o', join(dir, 'live.json')]).code,
     2,
   );
+});
+
+test('finish-live-read: a folder with results of an earlier read keeps them, and the plan goes to a new folder', () => {
+  const { dir, rowsPath, live } = setup();
+  const chunk = writeChunk(
+    dir,
+    'result-01.json',
+    live.filter((n) => n.id !== '10:1'),
+  );
+  const out = join(dir, 'live.json');
+  const finish = () =>
+    run('finish-live-read.mjs', [rowsPath, chunk, '-o', out]);
+  assert.equal(finish().code, 1);
+  const first = join(dir, 'live-missing-plan');
+  writeChunk(first, 'result-01.json', []);
+  const before = readdirSync(first).sort();
+  const again = finish();
+  assert.equal(again.code, 1, again.stderr);
+  const second = join(dir, 'live-missing-plan-2');
+  assert.equal(JSON.parse(again.stdout).supplementalPlan, second);
+  assert.ok(existsSync(join(second, 'read-chunk-01.js')));
+  assert.deepEqual(readdirSync(first).sort(), before);
 });

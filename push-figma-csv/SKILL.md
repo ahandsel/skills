@@ -35,8 +35,9 @@ All deterministic file work is scripted.
 The scripts live in [`scripts/`](./scripts/); each prints full usage with `--help`.
 In the commands below, `<skill-dir>` is the folder that holds this `SKILL.md`, and file arguments are relative to the current directory.
 
-* [`parse-sync-csv.mjs`](./scripts/parse-sync-csv.mjs) - parse the sync CSV into normalized JSON rows: decodes the cell-encoding contract in the `pull-figma-csv` skill, normalizes statuses (`TODO:` and `TODO:Push` become the single `todo` state), derives the `fileKey` and URL prefix, and refuses duplicate or invalid Figma IDs and a CSV whose rows name more than one Figma file.
+* [`parse-sync-csv.mjs`](./scripts/parse-sync-csv.mjs) - parse the sync CSV into normalized JSON rows: decodes the cell-encoding contract in the `pull-figma-csv` skill, normalizes statuses (`TODO:` and `TODO:Push` become the single `todo` state), derives the `fileKey` and URL prefix, and refuses duplicate or invalid Figma IDs, a `TODO:` row whose `Figma URL` names another layer than its `Figma ID`, and a CSV whose rows name more than one Figma file.
 * [`plan-live-read.mjs`](./scripts/plan-live-read.mjs) - plan chunked live Figma reads from `rows.json`: writes a manifest, per-chunk ID lists, and verbatim `use_figma` read scripts, so no TODO ID is left out of the live snapshot.
+  Refuses a folder that holds `result-NN.json` files of an earlier read.
 * [`merge-live-reads.mjs`](./scripts/merge-live-reads.mjs) - merge chunk JSON arrays (saved verbatim from `use_figma`) into one `live.json`.
 * [`check-live-coverage.mjs`](./scripts/check-live-coverage.mjs) - verify that every TODO row (or every row with `--require-all`) appears in `live.json`; when TODO IDs are missing, optionally auto-write a supplemental read plan with `--plan-missing`.
 * [`finish-live-read.mjs`](./scripts/finish-live-read.mjs) - merge chunk files into `live.json` and run the coverage check in one step; auto-writes a supplemental plan when TODO IDs are still missing.
@@ -44,9 +45,12 @@ In the commands below, `<skill-dir>` is the folder that holds this `SKILL.md`, a
   Pulled and Pushed rows that were not read get no drift check (`driftUnchecked`).
   Refuses to run when TODO rows are missing from `live.json` (prevents `not-in-live-read` skips).
   Default output is the machine-readable diff; `--markdown` prints the confirmation preview.
+  Both name the target Figma file, and the diff records the compared `Key` and `English` of every TODO row (`csvRows`) for `mark-pushed-csv.mjs`.
 * [`emit-write-scripts.mjs`](./scripts/emit-write-scripts.mjs) - generate the `use_figma` write payloads from the confirmed diff: page-agnostic batches of at most 60 nodes and 45,000 characters, a payload checksum that aborts a corrupted reproduction before any write, a stale guard that leaves a layer edited after the live read untouched, the canonical font-load recipe, read-back verification of every write, and `JSON.stringify`-escaped strings, so the copy never passes through hand-typing.
+  Each script names its target `fileKey`, and the `write-batch-NN.js` files of an earlier run are deleted first.
 * [`mark-pushed-csv.mjs`](./scripts/mark-pushed-csv.mjs) - after a successful push, flip exactly the written rows' `Status` to `Pushed`, or remove the row when `Key` is `{skip}` or `{userInput}`.
-  Takes the verified IDs from saved write results (`--ids-file`) or a comma-separated list (`--ids`), and marks the diff's no-op rows `Pushed` too with `--diff`.
+  Takes the verified IDs from saved write results (`--ids-file`, which needs `--diff`) or a comma-separated list (`--ids`), and marks the diff's no-op rows `Pushed` too with `--diff`.
+  Keeps a row `TODO:` when its `Key` or `English` changed after the diff, and lists it.
   It preserves every other row byte-for-byte, keeps the file's line endings, lists the write-result entries it keeps TODO (`partial` and `failed`), and ends with a copy coverage report that lists every TODO row whose English text reached no live layer.
   Dry run by default; applies with `--write`.
 * [`lib.mjs`](./scripts/lib.mjs) - shared library; the RFC 4180 CSV parser, status normalization, node-ID handling, and the live-read script live here.
@@ -100,7 +104,10 @@ If the file is not a valid sync CSV, or no Figma file is identified, stop and as
    The script decodes the cell-encoding contract, normalizes statuses, derives the `fileKey` that step 2 passes to `use_figma`, and refuses duplicate or invalid Figma IDs.
    It also exits 1 when the rows name more than one Figma file, where a branch URL's branch key counts as its own file key.
    A branch keeps its main file's node IDs, so a push of such a CSV would write some rows into the wrong file.
-   Ask the user which file the CSV belongs to, then refresh it with `refresh-csv.mjs --url <that file's URL>` from the `pull-figma-csv` skill, which moves every row to that file.
+   Ask the user which file the CSV belongs to, then refresh it from that file with `refresh-csv.mjs --url <that file's URL>` from the `pull-figma-csv` skill, which moves every row to that file and keeps the `TODO:` edits.
+   It also exits 1 when the `Figma URL` of a `TODO:` row names another layer than its `Figma ID`, for example after one column was sorted on its own, because the push would write the copy to the wrong layer.
+   Show the user the listed rows, and ask which of the two cells is right; never pick one yourself.
+   For a `Pulled` or `Pushed` row, the same mismatch is only a warning.
    Do not parse or decode CSV cells by hand - hand transcription is where copy fidelity breaks.
    Never push `pulled` or `pushed` rows: when such a row no longer matches Figma, the diff script reports it as drift but never writes it.
 
@@ -114,6 +121,7 @@ If the file is not a valid sync CSV, or no Figma file is identified, stop and as
 1. **Plan and run the live read (chunked).**
    Incomplete live snapshots cause `not-in-live-read` skips - the helper scripts below prevent that automatically.
    From `rows.json`, plan every required lookup, read each chunk with `use_figma`, merge, and repeat until coverage passes.
+   Keep the files of one push (`rows.json`, `live-chunks/`, `live.json`, `diff.json`, `write-scripts/`, and `write-results/`) in a new working folder in your scratchpad, so no file of an earlier push can feed this one.
 
    **a. Plan chunks** (default: every `TODO` row; pass `--status all` to include Pulled and Pushed rows for drift checks):
 
@@ -122,6 +130,7 @@ If the file is not a valid sync CSV, or no Figma file is identified, stop and as
    ```
 
    This writes `live-chunks/manifest.json`, `chunk-NN-ids.json`, and `read-chunk-NN.js` (canonical read scripts - do not hand-edit).
+   It deletes its own files of an earlier plan first, and refuses a folder that holds `result-NN.json` files, because old live values would be merged into this read.
 
    **b. Read each chunk** with `use_figma` (`skillNames: "figma-use"`, and the `fileKey` from `rows.json`).
    Pass each `read-chunk-NN.js` **verbatim**; save each returned array to `live-chunks/result-NN.json` without retyping or trimming.
@@ -133,6 +142,7 @@ If the file is not a valid sync CSV, or no Figma file is identified, stop and as
    ```
 
    When TODO IDs are still missing, `finish-live-read` exits non-zero and writes `live-missing-plan/` with supplemental `read-chunk-*.js` files for only the missing IDs.
+   When that folder already holds results, the plan goes to `live-missing-plan-2/`, and so on; the printed `supplementalPlan` names the folder.
    Read those chunks, merge **all** result files together (initial + supplemental), and re-run `finish-live-read` until it exits 0.
    Do not run `diff-live-rows` until coverage passes.
 
@@ -225,6 +235,7 @@ If the file is not a valid sync CSV, or no Figma file is identified, stop and as
    ```
 
    The script joins every CSV row to its live node and classifies it byte-exactly; do not compare strings by eye.
+   `diff.json` also holds the target `fileKey` and URL, and `csvRows` with the `Key` and `English` of every TODO row as they were compared.
    Its labels:
    * **updates** - TODO rows whose text, name, or both differ.
      The old value of each update is the layer's current Figma value from the live read, not the value pulled into the CSV.
@@ -250,6 +261,11 @@ If the file is not a valid sync CSV, or no Figma file is identified, stop and as
    Show the user the `--markdown` preview from step 2 (diff table, counts, conflicts, skipped reasons, and drift).
    **Do not write anything until the user confirms.**
    This is a hard gate - the skill edits a shared design file.
+   * **Check the target file.**
+     The preview starts with the file key and the URL that the push writes to, and says when the file is a branch.
+     A branch keeps its main file's node IDs, so the rest of the preview looks the same for both.
+     Name the target to the user, and get it confirmed together with the rows.
+     When the preview says that no Figma file is identified, stop and ask the user for the Figma link.
    * **Check the current Figma text.**
      The left side of each arrow in the preview is the layer as it is in Figma now, not the text that was pulled into the CSV.
      The CSV keeps no pulled baseline, so the scripts cannot tell a designer's edit made after the pull from the pulled text, and confirming overwrites that edit.
@@ -273,7 +289,7 @@ If the file is not a valid sync CSV, or no Figma file is identified, stop and as
    Top-level IDs resolve anywhere, and a missed instance-descendant ID is retried after loading its root's page with `page.loadAsync`, which does not switch pages.
    Each batch embeds the canonical text-edit recipe (load each node's own current fonts -> `await` -> set `characters` -> set `name`, with per-node `try/catch`), JSON-escapes every string, and embeds the checksum of its payload.
    When one update alone is too long for a script, the generator exits 1 and writes nothing; leave that row out with `--ids` and ask the user to update that text in Figma directly.
-   Pass each generated file's contents **verbatim** as the `use_figma` script, with the same `fileKey` - one call per batch, all calls in a single message so they run in parallel.
+   Pass each generated file's contents **verbatim** as the `use_figma` script, with the `fileKey` that its header comment names - one call per batch, all calls in a single message so they run in parallel.
    Never retype or edit the generated payloads.
 
    Each batch verifies its own integrity and its own writes:
@@ -284,13 +300,17 @@ If the file is not a valid sync CSV, or no Figma file is identified, stop and as
      A layer that a designer edited after the live read is left untouched and lands in `failed` with reason `stale`, so an edit made between the live read and the write is never overwritten.
      The guard does not cover an edit made between the pull and the live read: that edit is already the old value in the diff, which is why step 3 asks the user to check the current Figma text.
      Re-run the live read and the diff for the stale rows, and preview them again.
+     A value that already equals the new one is not stale and counts as written: an instance takes over the text that the same push wrote to its component.
+   * **Layer name** - Figma renames a layer that still has its automatic name when its text changes.
+     When the diff plans no rename, the script puts the old name back, and a name that does not stick lands in `failed` (`name-not-kept`).
    * **Read-back verification** - after each assignment the script reads the property back, so a write the file silently rejected (for example, a main component discarding an instance-child rename) lands in `failed` with a reason (`rename-rejected`, `text-write-rejected`) instead of in `mutatedNodeIds`.
      Only fully verified writes reach `mutatedNodeIds`.
    * **Partial writes** - when the diff held a row's text back (`textSkipped`, for example variable-bound text) but renamed the layer, the verified rename lands in `partial`, not in `mutatedNodeIds`, so the row stays `TODO:`.
    * **Per-node `try/catch`** - one bad node cannot abort the whole atomic batch; exceptions also come back in `failed`.
      If `use_figma` itself errors, **STOP** and follow `figma:figma-use` error recovery - do not blindly retry.
 
-   Save each returned result **verbatim** to `write-results/result-NN.json` in your scratchpad; step 6 consumes the `mutatedNodeIds` arrays from these files.
+   Save each returned result **verbatim** to `write-results/result-NN.json` in the working folder of this push; step 6 consumes the `mutatedNodeIds` arrays from these files.
+   Never pass a result of an earlier push to step 6: a row that was written then and edited since would be marked `Pushed`.
    When the diff has no updates, only no-op rows, skip this step and step 5.
 
 5. **Verify.**
@@ -300,6 +320,10 @@ If the file is not a valid sync CSV, or no Figma file is identified, stop and as
 6. **Update the CSV with the bundled script.**
    Pass the saved write results from step 4 and the diff from step 2.
    The script marks only each result file's `mutatedNodeIds` and the diff's no-op rows, and lists the `partial` and `failed` entries as kept `TODO:`, so the verified IDs never pass through hand-typing.
+   `--ids-file` needs `--diff`, because the script compares the `Key` and `English` of each row with the values in the diff.
+   A row that was edited after the diff stays `TODO:` and is listed with both values: Figma has the older copy, so run the push again for it.
+   A diff made by an older version of the script holds no such values and is refused; re-run the live read and the diff, and the rows that were already written come back as no-ops.
+   A result with `csOk: false` is listed as an aborted batch; run that write script again.
    Preview first - the dry run is the default - then apply with `--write`:
 
    ```bash
@@ -308,6 +332,7 @@ If the file is not a valid sync CSV, or no Figma file is identified, stop and as
    ```
 
    `--ids "123:456,789:12"` is still accepted for a small hand-confirmed subset.
+   Pass `--diff` with it too; without it, the rows are not compared, and the script says so.
    The script flips each normal row's `Status` cell to `Pushed`, removes rows whose `Key` is `{skip}` or `{userInput}`, refuses IDs whose row is not in the TODO state (all-or-nothing), and re-encodes only the matched rows - every other row is preserved byte-for-byte, and the file keeps its line endings (CRLF or LF).
    With `--diff`, it also marks `Pushed` the diff's no-op rows and its `empty-key` rows, whose copy was already live, so they do not stay `TODO:` forever.
    It ends with a copy coverage report, judged per row by node ID and `English` text: a `TODO:` row that stays unpushed is covered only when another row with the same `English` text is `Pushed` or `Pulled`, so a shared layer name such as `Label` never hides a row whose copy reached no live layer (see [Stale and instance-descendant IDs](#stale-and-instance-descendant-ids)).
@@ -371,13 +396,13 @@ When the copy coverage report flags a `TODO:` row whose copy reached no live lay
 This is the chat summary returned after the push, not file content.
 
 1. Target:
-   * Figma file (`fileKey`) derived from the `Figma URL` column
+   * Figma file (`fileKey` and URL, and whether it is a branch) derived from the `Figma URL` column
    * Source CSV path
    * Screenshot URL (from `get_screenshot`), noting that it is short-lived and expires
 2. Summary:
    * Rows updated in Figma (text, name, or both)
    * Rows marked `Pushed` in the CSV (written and no-op), and skip-marker rows removed from the CSV
-   * Rows kept `TODO:` because they were not fully written (renamed only, or stale)
+   * Rows kept `TODO:` because they were not fully written (renamed only, or stale), or because the CSV row was edited after the diff
    * Rows unchanged (no-op)
    * Conflicts left for the user (layer now a skip marker, or hidden)
    * Rows skipped, by reason (missing node, not text, variable-bound, empty)

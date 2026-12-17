@@ -12,10 +12,11 @@
 // Output:
 // * Writes merged live.json, prints coverage JSON. Exit 0 when TODO coverage OK.
 // Version history:
+// * v1.2 - 2026-12-17 - Write each supplemental plan to a folder without results of an earlier read (live-missing-plan, then live-missing-plan-2, and so on); set process.exitCode instead of calling process.exit(), so a piped reader gets the whole summary.
 // * v1.1 - 2026-12-02 - Generalized for use as a standalone skill: usage lines use <skill-dir> paths and generic file names; the usage example passes chunk files as a shell glob, since there is no --glob option.
 // * v1.0 - 2026-07-07 - Initial release.
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -28,7 +29,9 @@ const USAGE = `Usage: node <skill-dir>/scripts/finish-live-read.mjs <rows.json> 
 
 Merge live-read chunk files into live.json and verify every TODO row is covered.
 When TODO IDs are still missing, writes a supplemental read plan next to live.json
-(e.g. live-missing-plan/) automatically.
+(e.g. live-missing-plan/) automatically. A folder that already holds
+result-NN.json files keeps them, and the plan goes to live-missing-plan-2/, and
+so on; the summary names the folder.
 
 Options:
   -o, --output FILE   Merged live.json path (required).
@@ -103,10 +106,17 @@ const checkArgs = [
 if (opts['require-all']) checkArgs.push('--require-all');
 
 const coverage = checkLiveCoverage(rowsPath, opts.output, checkArgs);
-process.exit(coverage);
+process.exitCode = coverage;
 
 function checkLiveCoverage(rowsPath, livePath, checkArgs) {
-  const missingPlanDir = `${livePath.replace(/\.json$/i, '')}-missing-plan`;
+  const base = `${livePath.replace(/\.json$/i, '')}-missing-plan`;
+  const hasResults = (dir) =>
+    existsSync(dir) &&
+    readdirSync(dir).some((f) => /^result-\d+\.json$/.test(f));
+  let missingPlanDir = base;
+  for (let n = 2; hasResults(missingPlanDir); n++) {
+    missingPlanDir = `${base}-${n}`;
+  }
   checkArgs.push('--plan-missing', missingPlanDir);
   const r = spawnSync(process.execPath, checkArgs, { encoding: 'utf8' });
   if (r.stdout) process.stdout.write(r.stdout);

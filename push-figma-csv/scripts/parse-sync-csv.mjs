@@ -10,9 +10,10 @@
 // Output:
 // * JSON on stdout: { source, csvFile, fileKey, urlPrefix, rows, counts }.
 // * Row shape: { line, nodeId, key, english, status, rawStatus } with `key` and `english` decoded verbatim from the CSV cells.
-// * Summary line on stderr. Exit codes: 0 success, 1 CSV validation failure (bad header, invalid or duplicate Figma IDs, malformed quoting, or rows that name more than one Figma file), 2 invalid arguments or unreadable file.
+// * Summary line on stderr. Exit codes: 0 success, 1 CSV validation failure (bad header, invalid or duplicate Figma IDs, malformed quoting, a TODO row whose Figma URL names another layer than its Figma ID, or rows that name more than one Figma file), 2 invalid arguments or unreadable file.
 // * One file per CSV: every row's Figma URL must give the same file key, where a branch URL's branch key counts as its own file key. A CSV that mixes files (for example, the main file and its branch, which keep the same node IDs) exits 1, because the push targets a single fileKey and would write the other file's rows into the wrong file.
 // Version history:
+// * v1.6 - 2026-12-17 - Exit 1 when a TODO row's Figma URL names another layer than its Figma ID, for example after the Figma ID column was sorted on its own; the push used to write such a row to the wrong layer.
 // * v1.5 - 2026-12-08 - Exit 1 when the rows give more than one Figma file key (a branch key counts as its own file key), instead of pushing every row into the first row's file.
 // * v1.4 - 2026-12-02 - Generalized for use as a standalone skill: usage lines use <skill-dir> paths and generic file names.
 // * v1.3 - 2026-11-20 - Docs: drop the reference to a removed twin script.
@@ -33,7 +34,9 @@ The script parses the RFC 4180 cell-encoding contract (quoted commas, doubled
 quotes, embedded newlines), normalizes Status values (TODO: and TODO:Push
 become the single "todo" state; Extracted counts as "pulled"), refuses
 duplicate or invalid Figma IDs, and derives the fileKey and URL prefix from
-the Figma URL column.
+the Figma URL column. It also refuses a TODO row whose Figma URL names another
+layer than its Figma ID, compared by instance root, because the push would
+write the row to the wrong layer.
 
 Every row must point at the same Figma file. A branch URL's branch key
 counts as its own file key, so a CSV that mixes the main file and its branch
@@ -48,7 +51,8 @@ Options:
 Exit codes:
   0  Success.
   1  CSV validation failure (bad header, invalid or duplicate Figma IDs,
-     malformed quoting, or rows that name more than one Figma file).
+     malformed quoting, a TODO row whose Figma URL names another layer than
+     its Figma ID, or rows that name more than one Figma file).
   2  Invalid arguments or unreadable file.`;
 
 let opts;
@@ -118,7 +122,7 @@ if (rowsByFileKey.size > 1) {
     `❌ ${csvPath}: the rows name ${rowsByFileKey.size} Figma files: ${listing}.`,
   );
   console.error(
-    '❌ A push writes to one file only. Re-pull the CSV from one file, or refresh it with refresh-csv.mjs --url <the file to keep> so every row points at that file.',
+    '❌ A push writes to one file only. Re-pull the CSV from one file, or refresh it from the file to keep with refresh-csv.mjs --url <the URL of that file>, which moves every row to it.',
   );
   process.exit(1);
 }

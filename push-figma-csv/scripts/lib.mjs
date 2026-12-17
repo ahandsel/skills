@@ -9,6 +9,7 @@
 // Output:
 // * Exports parsing and encoding helpers for the sibling scripts. Running the file directly prints a short notice and exits 0.
 // Version history:
+// * v1.9 - 2026-12-17 - parseSyncCsv reports a TODO row whose Figma URL names another layer than its Figma ID as an error instead of a warning, the same way as the pull-figma-csv library.
 // * v1.8 - 2026-12-08 - The live-read script reports each TEXT layer's effective visibility (visible: false when the layer or an ancestor is hidden or has opacity 0), so diff-live-rows.mjs can hold back a layer hidden since the pull; add lineEndingOf so a rewrite keeps the file's record terminator; --help prints the usage notice.
 // * v1.7 - 2026-12-08 - extractFileKey returns the branch key for a /design/<fileKey>/branch/<branchKey>/ URL; parseCsv skips a leading UTF-8 BOM (kept in the header record's raw text) and reads a CRLF line break inside a quoted cell as LF; the live-read script flags text nested at any depth inside an instance as isInstanceChild.
 // * v1.6 - 2026-12-02 - Generalized for use as a standalone skill: usage lines use <skill-dir> paths and generic file names.
@@ -263,7 +264,9 @@ export function extractFileKey(input) {
  * [{ line, raw, key, english, rawStatus, status, id, url }].
  * errors/warnings are [{ line, message }]. Structural problems (bad header,
  * wrong column count, invalid or duplicate Figma IDs, malformed quoting) are
- * errors; unknown statuses and URL/ID disagreements are warnings.
+ * errors; unknown statuses are warnings. A URL that names another layer than
+ * the row's Figma ID is an error for a TODO row, because a push would write
+ * the copy to the wrong layer, and a warning for any other row.
  */
 export function parseSyncCsv(content) {
   const errors = [];
@@ -343,10 +346,15 @@ export function parseSyncCsv(content) {
     }
     const urlId = nodeIdFromUrl(row.url);
     if (urlId && instanceRootOf(urlId) !== instanceRootOf(row.id)) {
-      warnings.push({
-        line: rec.line,
-        message: `Figma URL points at ${urlId}, not at this row's Figma ID ${row.id}`,
-      });
+      const message = `Figma URL points at ${urlId}, not at this row's Figma ID ${row.id}`;
+      if (row.status === 'todo') {
+        errors.push({
+          line: rec.line,
+          message: `${message} - a push would write this TODO row to the wrong layer, so restore the right ID or URL`,
+        });
+      } else {
+        warnings.push({ line: rec.line, message });
+      }
     }
     rows.push(row);
   }

@@ -4,11 +4,14 @@
 // General notes:
 // * Purpose: Generate the use_figma write payloads from a confirmed diff (diff-live-rows.mjs output) - one .js file per batch, at most 60 nodes and at most 45,000 characters each, with every string JSON-escaped programmatically so the copy never passes through hand-typing.
 // * Character budget: use_figma rejects a script over 50,000 characters, so a batch closes early when the next node would push its script over 45,000 characters (UTF-16 code units, which is never less than the character count). One node whose script alone is over the budget stops the run with exit 1 and nothing written.
+// * Target file: every generated script names the diff's fileKey and URL in its header comment, and a diff without a fileKey is refused, because a script for the main file also runs on its branch.
+// * Reused folder: write-batch-NN.js files of an earlier run are deleted from --out-dir before the new ones are written, and no other file is. An old batch can hold rows that the user did not confirm this time.
 // * Page names go into a comment line with every line break (CR, LF, U+2028, U+2029) replaced by a space, so a page name can never end the comment and run as code.
 // * Batches are page-agnostic: top-level IDs resolve anywhere, and a missed instance-descendant ID is retried after loading its instance root's page with page.loadAsync (which does not switch pages), so one batch can span pages.
 // * Each generated script embeds the checksum of its own payload and aborts without writing when the recomputed value does not match (csOk: false) - a slip while reproducing the script into the use_figma call costs one cheap retry, never a bad write.
 // * Each generated script follows the canonical figma-use text-edit recipe (load the node's own fonts, await, set characters, set name) and verifies every write by reading the property back; only fully verified nodes reach mutatedNodeIds, so a silently rejected instance-child rename can never be marked Pushed.
-// * Stale guard: each payload entry carries the old name and text from the diff, and the script compares them with the live layer before it changes anything. A layer that was edited after the live read is left untouched and returned in failed with reason "stale". The guard does not cover an edit made between the pull and the live read: the CSV keeps no pulled baseline, so the diff's old value is already the edited text.
+// * Stale guard: each payload entry carries the old name and text from the diff, and the script compares them with the live layer before it changes anything. A layer that was edited after the live read is left untouched and returned in failed with reason "stale". A value that already equals the new one is not stale and is not written again: an instance takes over the text that the same push wrote to its component. The guard does not cover an edit made between the pull and the live read: the CSV keeps no pulled baseline, so the diff's old value is already the edited text.
+// * Layer name: Figma renames a text layer that still has its automatic name when its text changes (autoRename). When the diff plans no rename, the script puts the old name back and reads it back, so the layer name keeps matching the Key cell.
 // * Partial writes: when the diff held the text back (textSkipped, for example variable-bound text), the rename is still written and verified, but the node is returned in partial instead of mutatedNodeIds, because the row's English cell did not reach Figma and the row must stay TODO.
 // Usage:
 //   node <skill-dir>/scripts/emit-write-scripts.mjs diff.json --out-dir write-scripts
@@ -17,8 +20,9 @@
 // Output:
 // * One write-batch-NN.js file per batch in --out-dir, plus a manifest on stdout listing each file, its node count, its character count, and the pages it touches.
 // * Each generated script returns { csOk, mutatedNodeIds, partial, failed }: mutatedNodeIds holds fully written nodes, partial holds renamed nodes whose text was held back, and failed holds stale, missing, and rejected nodes.
-// * Exit codes: 0 success, 1 nothing to emit, an empty-text update without --allow-empty, or one update too long for a single script, 2 invalid arguments or malformed input (including an update without its old name and text).
+// * Exit codes: 0 success, 1 nothing to emit, an empty-text update without --allow-empty, or one update too long for a single script, 2 invalid arguments or malformed input (including an update without its old name and text, and a diff without a fileKey).
 // Version history:
+// * v2.5 - 2026-12-17 - Name the target fileKey and URL in every script and refuse a diff without a fileKey; delete write-batch files of an earlier run first; put the layer name back when a text write renamed the layer; accept a live value that already equals the new one instead of reporting it stale.
 // * v2.4 - 2026-12-08 - Split batches by a 45,000-character script budget as well as the 60-node cap, and refuse one update too long for a single script; replace line breaks in page names in the batch comment, so a page name cannot end the comment and run as code.
 // * v2.3 - 2026-12-08 - Embed each update's old name and text and skip a layer whose live value changed since the read (failed, reason "stale"); return a renamed node whose text the diff held back in partial instead of mutatedNodeIds, so it is not marked Pushed.
 // * v2.2 - 2026-12-02 - Generalized for use as a standalone skill: usage lines use <skill-dir> paths and generic file names.
@@ -26,7 +30,13 @@
 // * v2.0 - 2026-08-28 - Page-agnostic batches of up to 60 nodes, a payload checksum guard that aborts a corrupted reproduction before any write, read-back verification of every write, and skipInvisibleInstanceChildren set in the payload.
 // * v1.0 - 2026-07-03 - Initial release.
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const BATCH_SIZE = 60;
@@ -50,16 +60,20 @@ in mutatedNodeIds.
 Stale guard: each entry carries the old name and text from the diff. A layer
 whose live name or text no longer matches them (a designer edited it after
 the live read) is not changed and comes back in failed with reason "stale".
+A value that already equals the new one counts as written.
 An edit made before the live read is not caught: it is the old value the
 preview showed as the current Figma text.
 A renamed node whose text the diff held back (textSkipped) comes back in
 partial, not in mutatedNodeIds, so mark-pushed-csv keeps its row TODO.
 
-Pass each generated file's contents verbatim as the use_figma script - one
-call per batch, all calls in a single message. Do not edit the payloads.
+Pass each generated file's contents verbatim as the use_figma script, with the
+fileKey that its header comment names - one call per batch, all calls in a
+single message. Do not edit the payloads.
 
 Options:
   --out-dir DIR   Directory for the generated .js files (created if needed).
+                  write-batch-NN.js files of an earlier run are deleted first;
+                  no other file is touched.
   --ids LIST      Comma-separated node IDs to include (the user-confirmed
                   subset). Quote the value: instance-child IDs contain ";".
   --allow-empty   Permit updates that blank a layer's text.
@@ -70,7 +84,8 @@ Exit codes:
   1  Nothing to emit, an empty-text update without --allow-empty, or one
      update whose script alone is over the character budget.
   2  Invalid arguments or malformed input (including an update without its
-     old name and text - re-run diff-live-rows.mjs).`);
+     old name and text, or a diff without a fileKey - re-run
+     diff-live-rows.mjs).`);
 }
 
 const args = process.argv.slice(2);
@@ -139,6 +154,15 @@ if (withoutOld.length > 0) {
   process.exit(2);
 }
 
+// Every script must say which file it is for.
+if (typeof diff.fileKey !== 'string' || diff.fileKey === '') {
+  console.error(
+    `❌ ${diffPath} names no Figma file (fileKey). Re-run parse-sync-csv.mjs and diff-live-rows.mjs. When the CSV has no usable Figma URL, stop and ask the user for the Figma link.`,
+  );
+  process.exit(2);
+}
+const target = `${diff.fileKey}${diff.urlPrefix ? ` (${diff.urlPrefix})` : ''}`;
+
 let updates = diff.updates;
 if (idsFilter) {
   const known = new Set(updates.map((u) => u.nodeId));
@@ -204,6 +228,7 @@ function renderScript({ batch, batchIndex, batchCount }) {
   const checksum = checksumOf(payload);
   return `// Generated by push-figma-csv emit-write-scripts.mjs - do not edit by hand.
 // skillNames: "figma-use"
+// Target fileKey: ${commentSafe(target)}
 // Batch ${batchIndex}/${batchCount} - ${entries.length} node(s) - page(s): ${pageNamesOf(batch).map(commentSafe).join(', ')}.
 // Page-agnostic: top-level IDs resolve anywhere, and a missed instance-descendant
 // ID is retried after loading its root's page (page.loadAsync switches nothing).
@@ -246,16 +271,20 @@ for (const u of updates) {
       continue;
     }
     // Stale guard: the layer must still hold the name and text the preview
-    // showed; an edit made after the live read is never overwritten.
+    // showed; an edit made after the live read is never overwritten. A value
+    // that already equals the new one is done: an instance takes over the text
+    // that this push wrote to its component.
+    const textDone = u.characters != null && n.characters === u.characters;
+    const nameDone = u.name != null && n.name === u.name;
     const changed = [];
-    if (n.characters !== u.oldText) changed.push('text');
-    if (n.name !== u.oldName) changed.push('name');
+    if (n.characters !== u.oldText && !textDone) changed.push('text');
+    if (n.name !== u.oldName && !nameDone) changed.push('name');
     if (changed.length > 0) {
       failed.push({ id: u.id, reason: 'stale', changed });
       continue;
     }
     const problems = [];
-    if (u.characters != null) {
+    if (u.characters != null && !textDone) {
       // Load the node's OWN current fonts (handles mixed-font nodes); never a hardcoded default.
       const segs = n.getStyledTextSegments(['fontName']);
       const fonts = segs.length ? segs.map((s) => s.fontName) : [n.fontName];
@@ -264,10 +293,14 @@ for (const u of updates) {
       // Read back: only a write that actually landed counts.
       if (n.characters !== u.characters) problems.push('text-write-rejected');
     }
-    if (u.name != null) {
-      n.name = u.name;
+    // Without a planned rename the layer keeps its name, even when Figma
+    // derived a new one from the text just written (autoRename).
+    const wantedName = u.name != null ? u.name : u.oldName;
+    if (n.name !== wantedName) {
+      n.name = wantedName;
       // Read back: a main component can silently reject an instance-child rename.
-      if (n.name !== u.name) problems.push('rename-rejected');
+      if (n.name !== wantedName)
+        problems.push(u.name != null ? 'rename-rejected' : 'name-not-kept');
     }
     if (problems.length > 0) {
       failed.push({ id: u.id, reason: problems.join('+') });
@@ -331,6 +364,16 @@ if (overBudget !== -1) {
 
 const absOutDir = resolve(outDir);
 mkdirSync(absOutDir, { recursive: true });
+// An old batch can hold rows that the user did not confirm this time.
+const oldBatches = readdirSync(absOutDir).filter((f) =>
+  /^write-batch-\d+\.js$/.test(f),
+);
+for (const f of oldBatches) rmSync(join(absOutDir, f));
+if (oldBatches.length > 0) {
+  console.log(
+    `⚠️ Deleted ${oldBatches.length} write script(s) of an earlier run from ${absOutDir}.`,
+  );
+}
 
 const manifest = [];
 batches.forEach((batch, idx) => {
@@ -350,6 +393,7 @@ for (const m of manifest) {
     `  - ${m.file} - ${m.nodes} node(s), ${m.chars} characters - page(s): ${m.pages.map(commentSafe).join(', ')}`,
   );
 }
+console.log(`Target fileKey: ${commentSafe(target)}`);
 console.log(
-  "Next: pass each file's contents verbatim as the use_figma script - one call per batch, all calls in a single message. A { csOk: false } result means the reproduction slipped: re-read that file and run it again. Do not edit the payloads.",
+  "Next: pass each file's contents verbatim as the use_figma script, with that fileKey - one call per batch, all calls in a single message. A { csOk: false } result means the reproduction slipped: re-read that file and run it again. Do not edit the payloads.",
 );
