@@ -42,10 +42,12 @@ It lists every page that has no counterpart, every source page that was renamed 
 * Exit `0` means the trees are at parity, but stale pairs may remain.
   Stale pairs are warnings and do not change the exit code, because a newer source commit does not always change the meaning.
   When any pair is stale, the summary line reads `N page pair(s) at parity, M may be stale` instead of `All N page pair(s) are at parity`, so read the ⚠️ lines before you call the trees in sync.
-* Exit `2` means a configuration error (bad arguments, not a git checkout, or an unreadable page).
+* Exit `2` means a configuration error: bad arguments, not a git checkout, a tree with no tracked `.md` page, or an unreadable page.
+  Nothing was compared, so fix the cause and run the checker again.
 
 The checker reads tracked files only, so commit or stage new pages before you trust a clean result.
 It finds renames in the commit history only, so commit a source rename before you run it.
+Staleness also comes from the commit history, so when the checker warns about a shallow clone, run `git fetch --unshallow` first, or report staleness as unknown.
 
 To inspect the file lists without the script, compare the two trees directly:
 
@@ -82,11 +84,11 @@ Check all three kinds:
 
 * **Content drift**: the source page changed after its target counterpart was last updated.
   `--stale` reports these pairs as warnings, which do not change the exit code.
-  To check one pair by hand, compare the last commits:
+  To check one pair by hand, compare the commit times of the last commits (not the author times, which a rebase or a cherry-pick keeps from the older change):
 
   ```bash
-  en_time=$(git log -n 1 --format=%aI -- "$en_path")
-  ja_time=$(git log -n 1 --format=%aI -- "$ja_path")
+  en_time=$(git log -n 1 --format=%cI -- "$en_path")
+  ja_time=$(git log -n 1 --format=%cI -- "$ja_path")
   ```
 
   If the source time is newer, read the source diff since the target's last commit (`git log -p --since="$ja_time" -- "$en_path"`) to see whether the meaning changed.
