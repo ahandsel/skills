@@ -7,6 +7,10 @@
 // Output:
 // * node:test results; each test writes its fixtures to a temporary folder that is removed afterward.
 // Version history:
+// * v1.3 - 2026-12-17 - Add tests for fences on list item lines, commented tables, other CSV
+//   delimiters, --out on the input file, cells that cannot convert back, and lint-csv --out on a
+//   clean file, and for input that is not UTF-8, fence closers, delimiter rows, line endings,
+//   blank rows, and option conflicts, which no test covered.
 // * v1.2 - 2026-12-08 - Add tests for a slow stdin pipe, a code span at the start of a line,
 //   fence indentation, `<br>` inside inline code, and trimmed edge spaces in csv-to-md.
 // * v1.1 - 2026-12-08 - Add tests for lint-csv skipping the write on row problems, values with
@@ -18,9 +22,11 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   existsSync,
+  linkSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -568,4 +574,235 @@ test('csv-to-md reports the cells whose edge spaces it trims', () => {
   );
   assert.match(stderr, /Trimmed leading or trailing spaces from 3 cell\(s\)/);
   assert.match(stderr, /row 1 column 2, row 2 column 1, row 2 column 2/);
+});
+
+const SMALL_TABLE = ['| k | v |', '| - | - |', '| a | b |'];
+const doc = (...lines) => `${lines.join('\n')}\n`;
+
+test('a table in a code fence on a list item line is skipped, and one after it is found', () => {
+  for (const [open, indent, close] of [
+    ['1. ```md', '   ', '```'],
+    ['- ```md', '  ', '```'],
+    ['- - ~~~', '    ', '~~~'],
+    ['* Step\n  1. ```md', '     ', '```'],
+    ['1. ````md', '   ', '`````'],
+    // A fence that is never closed ends with its list item.
+    ['- ```md', '  ', ''],
+  ]) {
+    const input = doc(
+      open,
+      `${indent}| code | x |`,
+      `${indent}| - | - |`,
+      indent + close,
+      '',
+      ...SMALL_TABLE,
+    );
+    const { status, stdout } = run(['md-to-csv'], input);
+    assert.equal(status, 0);
+    assert.equal(stdout, 'k,v\na,b\n');
+    assert.equal(run(['md-to-csv', '--table', '2'], input).status, 2);
+  }
+});
+
+test('only a matching fence closes a code block', () => {
+  const input = doc(
+    '````md',
+    '```',
+    ...SMALL_TABLE,
+    '~~~~',
+    ...SMALL_TABLE,
+    '````js',
+    ...SMALL_TABLE,
+    '````',
+  );
+  assert.equal(run(['md-to-csv'], input).status, 2);
+});
+
+test('tables in HTML comments, other HTML blocks, and indented code are skipped', () => {
+  for (const block of [
+    ['<!--', '| old | x |', '| - | - |', '| 1 | 2 |', '-->'],
+    ['<!--', '', '| old | x |', '| - | - |', '', '-->'],
+    ['<pre>', '', '| old | x |', '| - | - |', '</pre>'],
+    ['    | old | x |', '    | - | - |', '    | 1 | 2 |'],
+  ]) {
+    const file = fixture(doc(...block, '', ...SMALL_TABLE), 'md');
+    assert.equal(run(['md-to-csv', file]).stdout, 'k,v\na,b\n');
+    assert.equal(run(['md-to-list', file, '--write']).status, 0);
+    assert.equal(
+      readFileSync(file, 'utf8'),
+      doc(...block, '', '* k: a', '  * v: b'),
+    );
+  }
+});
+
+test('a CSV file with another delimiter is reported and never rewritten', () => {
+  for (const [content, name] of [
+    ['A;"x;y"\n1;2\n', 'semicolon'],
+    ['A\tB\n1\t2\n', 'tab'],
+    ['"Name";"Value"\n"a";"b"\n', 'semicolon'],
+    ['"Name"\t"Value"\n"a"\t"b"\n', 'tab'],
+  ]) {
+    const file = fixture(content, 'csv');
+    const out = join(workDir, 'other-delimiter.csv');
+    for (const args of [
+      ['lint-csv', file, '--write'],
+      ['lint-csv', file, '--out', out],
+      ['lint-csv', file],
+      ['csv-to-md', file, '--out', out],
+    ]) {
+      const { status, stdout, stderr } = run(args);
+      assert.equal(status, 1, args.join(' '));
+      assert.equal(stdout, '');
+      assert.match(stderr, new RegExp(`uses a ${name} as its delimiter`));
+      assert.doesNotMatch(stderr, /Fixed|Would fix|Converted/);
+    }
+    assert.equal(readFileSync(file, 'utf8'), content);
+    assert.equal(existsSync(out), false);
+    const report = JSON.parse(
+      run(['lint-csv', file, '--json', '--write']).stdout,
+    );
+    assert.equal(report.written, false);
+    assert.equal(report.errors.length, 1);
+  }
+});
+
+test('a one-column CSV file may have a quoted header with a semicolon', () => {
+  const file = fixture('"Notes; details"\nx;y\n', 'csv');
+  const { status, stderr } = run(['lint-csv', file, '--write']);
+  assert.equal(status, 0);
+  assert.match(stderr, /is clean/);
+  assert.equal(readFileSync(file, 'utf8'), '"Notes; details"\nx;y\n');
+  const csv = run(
+    ['md-to-csv', '--columns', 'a;b'],
+    '| a;b | c |\n| - | - |\n| 1 | 2 |\n',
+  ).stdout;
+  assert.equal(csv, '"a;b"\n1\n');
+});
+
+test('--out on the input file exits 2 and leaves the file unchanged', () => {
+  const content = doc('# Keep', '', ...SMALL_TABLE, '', 'Keep.');
+  const file = fixture(content, 'md');
+  const symbolic = join(workDir, 'symbolic.md');
+  const hard = join(workDir, 'hard.md');
+  symlinkSync(file, symbolic);
+  linkSync(file, hard);
+  for (const out of [file, symbolic, hard]) {
+    for (const command of ['md-to-list', 'md-to-csv']) {
+      const { status, stderr } = run([command, file, '--out', out]);
+      assert.equal(status, 2);
+      assert.match(stderr, /is the input file/);
+    }
+  }
+  assert.equal(readFileSync(file, 'utf8'), content);
+  const csv = fixture('a,b\n1,2\n', 'csv');
+  assert.equal(run(['csv-to-md', csv, '--out', csv]).status, 2);
+  assert.equal(readFileSync(csv, 'utf8'), 'a,b\n1,2\n');
+});
+
+test('full-width and no-break spaces at the edge of a cell survive a round trip', () => {
+  const csv = 'k,v\na,"\u3000wide"\nb,"nbsp\u00a0"\n';
+  const table = run(['csv-to-md'], csv);
+  assert.doesNotMatch(table.stderr, /⚠️/);
+  assert.equal(run(['md-to-csv'], table.stdout).stdout, csv);
+  assert.equal(
+    run(['md-to-csv'], 'k | v\n- | -\na | b\u3000\n').stdout,
+    'k,v\na,"b\u3000"\n',
+  );
+});
+
+test('csv-to-md warns about cells that md-to-csv cannot give back', () => {
+  const { status, stderr } = run(
+    ['csv-to-md'],
+    'k,v\na,literal <br> tag\nb,"`x\ny`"\nc,`<br>` in code\nd,"two\nlines"\n',
+  );
+  assert.equal(status, 0);
+  assert.match(
+    stderr,
+    /⚠️ 2 cell\(s\) hold a literal <br> .*: row 2 column 2, row 3 column 2\./,
+  );
+});
+
+test('md-to-list unescapes pipes in inline code only', () => {
+  const { stdout } = run(
+    ['md-to-list'],
+    '| `a \\| b` | v |\n| - | - |\n| `x \\| y` | p \\| q |\n',
+  );
+  assert.equal(stdout, '* `a | b`: `x | y`\n  * v: p \\| q\n');
+});
+
+test('lint-csv --out writes a clean file too', () => {
+  const file = fixture('a,b\n1,2\n', 'csv');
+  const out = join(workDir, 'clean-copy.csv');
+  const { status, stderr } = run(['lint-csv', file, '--out', out]);
+  assert.equal(status, 0);
+  assert.match(stderr, /✅ Wrote /);
+  assert.equal(readFileSync(out, 'utf8'), 'a,b\n1,2\n');
+});
+
+test('input that is not UTF-8 exits 2 and stays byte-identical', () => {
+  const bytes = Buffer.from([0x61, 0x2c, 0x93, 0xfa, 0x0a]); // Shift_JIS
+  const file = fixture(bytes, 'csv');
+  const { status, stderr } = run(['lint-csv', file, '--write']);
+  assert.equal(status, 2);
+  assert.match(stderr, /not valid UTF-8/);
+  assert.deepEqual(readFileSync(file), bytes);
+});
+
+test('a delimiter row with another cell count does not make a table', () => {
+  assert.equal(run(['md-to-csv'], '| a | b |\n| - |\n| 1 | 2 |\n').status, 2);
+});
+
+test('an escaped pipe at the end of a row is cell text', () => {
+  assert.equal(
+    run(['md-to-csv'], 'a | b\n- | -\n1 | 2 \\|\n').stdout,
+    'a,b\n1,2 |\n',
+  );
+});
+
+test('lint-csv reports a blank row, and normalizes line endings and blank end lines', () => {
+  const blank = run(['lint-csv'], 'a,b\n\n1,2\n');
+  assert.equal(blank.status, 1);
+  assert.match(blank.stderr, /row 2 \(line 2\): blank row/);
+  const mixed = run(['lint-csv'], '\uFEFFa,b\r\n1,2\n3,4\r\n\r\n');
+  assert.equal(mixed.stdout, 'a,b\r\n1,2\r\n3,4\r\n');
+  assert.match(mixed.stderr, /Normalized line endings to CRLF/);
+  assert.match(mixed.stderr, /Removed blank lines at the end/);
+  assert.match(mixed.stderr, /Removed the UTF-8 byte order mark/);
+});
+
+test('line numbers count the line breaks inside quoted fields', () => {
+  const { stderr } = run(['lint-csv'], 'a,b\n"x\ny",1\n1,2,3\n');
+  assert.match(stderr, /row 3 \(line 4\): has 3 fields/);
+});
+
+test('a lone carriage return ends a CSV row', () => {
+  assert.equal(
+    run(['md-to-csv'], run(['csv-to-md'], 'a,b\r1,2\r').stdout).stdout,
+    'a,b\n1,2\n',
+  );
+});
+
+test('--columns ignores case, and write options that conflict exit 2', () => {
+  assert.equal(
+    run(['md-to-csv', '--columns', 'V'], doc(...SMALL_TABLE)).stdout,
+    'V\nb\n',
+  );
+  const file = fixture('a,"b"\n1,2\n', 'csv');
+  const out = join(workDir, 'conflict.csv');
+  assert.equal(run(['lint-csv', file, '--write', '--out', out]).status, 2);
+  assert.equal(run(['lint-csv', file, '--check', '--write']).status, 2);
+  assert.equal(readFileSync(file, 'utf8'), 'a,"b"\n1,2\n');
+  assert.equal(existsSync(out), false);
+});
+
+test('md-to-list keeps the indent of a table in a list item', () => {
+  const file = fixture(
+    doc('* Item', '', ...SMALL_TABLE.map((line) => `  ${line}`)),
+    'md',
+  );
+  assert.equal(run(['md-to-list', file, '--write']).status, 0);
+  assert.equal(
+    readFileSync(file, 'utf8'),
+    doc('* Item', '', '  * k: a', '    * v: b'),
+  );
 });

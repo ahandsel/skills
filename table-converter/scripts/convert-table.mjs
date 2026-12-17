@@ -10,18 +10,28 @@
 //   into `<br>`, and md-to-csv reverses both.
 //   md-to-csv keeps a `<br>` inside an inline code span as text, as Markdown renders it.
 //   csv-to-md trims leading and trailing spaces from a cell, because a Markdown table cell
-//   cannot keep them, and lists each trimmed cell in a warning.
+//   cannot keep them, and lists each trimmed cell in a warning. Only spaces and tabs count;
+//   a full-width or no-break space is cell text.
+//   A `<br>` that is already in a CSV value, and a line break inside inline code, cannot be
+//   told apart from the `<br>` of a line break, so csv-to-md warns about those cells.
+//   md-to-list turns `\|` inside inline code into `|`, because only a table cell hides the
+//   backslash there.
 // * csv-to-md pads columns the way Prettier does, counting East Asian wide and fullwidth
 //   characters and emoji as two columns.
 // * md-to-list --write replaces only the chosen table, keeps a byte order mark and every other
 //   byte of the file, and adds a blank line after the list when a non-blank line follows it.
 // * lint-csv writes nothing (with --write or --out) when it finds a row problem, because its
-//   fixes would rewrite rows that it could not parse.
+//   fixes would rewrite rows that it could not parse. With --out, it writes the file also when
+//   the input is already clean.
+// * CSV files use commas. When the header is one field with a semicolon or a tab in it,
+//   lint-csv and csv-to-md name that delimiter, write nothing, and exit 1.
+// * --out never names the input file, except for lint-csv, where it equals --write.
 // * Tables follow GFM: a non-blank line right after a table is a table row, unless it starts
 //   another block (a heading, quote, list item, fence, thematic break, HTML block, or code).
-// * A fence opens as CommonMark says: at most 3 spaces of indent (or 3 past the content column
-//   of a list item), and never with a backtick in a backtick fence's info string, so a line that
-//   starts with a code span such as ```js``` is not a fence.
+// * Tables inside code blocks and HTML blocks, such as comments, are skipped. A block scanner
+//   follows the CommonMark rules, also inside list items and blockquotes: a fence can start on
+//   a list item line (`1. ```bash`), and a line that starts with a code span such as ```js```
+//   is not a fence.
 // * Reads stdin with a blocking read, so a slow pipe works.
 // * Uses only Node.js built-ins.
 //
@@ -38,9 +48,14 @@
 // * Status lines and findings on stderr, marked with ✅, ℹ️, ⚠️, and ❌.
 //   lint-csv --json prints a JSON report on stdout instead.
 // * Exit codes: 0 = success, 1 = findings (lint-csv found a change or an error, or a table has
-//   rows with extra cells), 2 = usage or input error.
+//   rows with extra cells, or the CSV file does not use commas), 2 = usage or input error.
 //
 // Version history:
+// * v1.3 - 2026-12-17 - Skip tables in HTML comments, HTML blocks, indented code, and fences that
+//   start on a list item line, with a CommonMark block scanner. Report a semicolon or tab
+//   delimiter instead of rewriting the file. Refuse --out on the input file. Keep full-width and
+//   no-break spaces at the edge of a cell, unescape pipes inside code in md-to-list, and warn
+//   about cells that cannot convert back. lint-csv --out writes a clean file too.
 // * v1.2 - 2026-12-08 - Read a slow stdin pipe without an EAGAIN crash. Do not open a fence on a
 //   line that starts with a code span (```js```) or that is indented 4 or more spaces past its
 //   list item. md-to-csv keeps `<br>` inside inline code as text, and csv-to-md warns about the
@@ -51,7 +66,13 @@
 //   written, exits 2 with a message instead of a stack trace.
 // * v1.0 - 2026-12-07 - Initial release.
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname } from 'node:path';
 import { isatty } from 'node:tty';
 import { parseArgs } from 'node:util';
@@ -82,6 +103,8 @@ function printUsage() {
       'Convert tables between CSV and Markdown, turn a Markdown table into a nested list,',
       'or lint a CSV file. Reads stdin when no file is given.',
       '',
+      'Tables inside code blocks and HTML comments are skipped.',
+      '',
       'Commands:',
       '  csv-to-md    Convert a CSV file into an aligned Markdown table. Spaces at the',
       '               start or end of a cell are trimmed, with a warning.',
@@ -96,7 +119,8 @@ function printUsage() {
       '  --columns <spec>     Select, reorder, and rename columns, for example',
       '                       "Key=key_name,English=en". A name without "=" keeps its',
       '                       header. csv-to-md and md-to-csv only.',
-      '  --out <file>         Write the result to this file instead of stdout.',
+      '  --out <file>         Write the result to this file instead of stdout. It cannot be',
+      '                       the input file, except for lint-csv.',
       '  --write              Edit the input file in place. md-to-list replaces only the',
       '                       chosen table. md-to-list and lint-csv only.',
       '                       lint-csv writes nothing, with --write or --out, when it',
@@ -110,7 +134,8 @@ function printUsage() {
       'Exit codes:',
       '  0  success (lint-csv: the file is already clean, or --write fixed everything)',
       '  1  findings (lint-csv: the file would change or has rows to fix by hand;',
-      '     md-to-csv and csv-to-md: rows with extra cells)',
+      '     md-to-csv and csv-to-md: rows with extra cells; lint-csv and csv-to-md:',
+      '     a file that uses semicolons or tabs instead of commas)',
       '  2  usage or input error',
     ].join('\n'),
   );
@@ -161,6 +186,16 @@ function readInput(file) {
   return { text, hadBom };
 }
 
+// True when both paths name the same existing file, through a symbolic link, a hard link, or
+// a different spelling on a case-insensitive file system.
+function isSameFile(a, b) {
+  if (!existsSync(a) || !existsSync(b)) return false;
+  if (realpathSync(a) === realpathSync(b)) return true;
+  const statA = statSync(a);
+  const statB = statSync(b);
+  return statA.dev === statB.dev && statA.ino === statB.ino;
+}
+
 // Write a file, turning file system errors into input errors (exit 2).
 function writeOutput(path, text) {
   try {
@@ -190,7 +225,8 @@ function emit(text, out) {
 // ---------------------------------------------------------------------------
 // CSV
 
-// Parse CSV text into records of { fields: [{ value, quoted }], line }.
+// Parse CSV text into records of { fields: [{ value, quoted, hasTail }], line }, where
+// `hasTail` marks a field with text after its closing quote.
 // Lenient: spaces before an opening quote and after a closing quote are dropped, and a
 // stray quote inside an unquoted field is kept as text.
 function parseCsv(text) {
@@ -203,11 +239,14 @@ function parseCsv(text) {
   let quoted = false;
   let inQuotes = false;
   let closed = false;
+  let hasTail = false;
+  let gap = '';
   let line = 1;
   let recordLine = 1;
 
   const endField = () => {
-    fields.push({ value, quoted });
+    fields.push({ value, quoted, hasTail });
+    hasTail = false;
     value = '';
     quoted = false;
     inQuotes = false;
@@ -229,6 +268,7 @@ function parseCsv(text) {
         } else {
           inQuotes = false;
           closed = true;
+          gap = '';
         }
       } else {
         if (ch === '\n') line += 1;
@@ -257,8 +297,13 @@ function parseCsv(text) {
       continue;
     }
     if (closed) {
-      if (ch === ' ' || ch === '\t') continue;
+      if (ch === ' ' || ch === '\t') {
+        gap += ch;
+        continue;
+      }
       problems.push({ line, message: 'text after a closing quote' });
+      hasTail = true;
+      value += gap;
       closed = false;
     }
     value += ch;
@@ -294,22 +339,256 @@ function csvNeedsQuotes(value) {
   return /[",\r\n]/.test(value) || /^\s|\s$/.test(value);
 }
 
-function formatCsvField(value) {
-  return csvNeedsQuotes(value) ? `"${value.replaceAll('"', '""')}"` : value;
+function quoteCsvField(value) {
+  return `"${value.replaceAll('"', '""')}"`;
+}
+
+// A header that is one field with a semicolon or a tab in it means that the file uses that
+// character as its delimiter, so every row would be read as one column. A header that is
+// quoted as a whole is real text. Returns a message, or null.
+function findOtherDelimiter(records) {
+  const { fields } = records[0];
+  if (fields.length > 1 || (fields[0].quoted && !fields[0].hasTail))
+    return null;
+  const match = /[;\t]/.exec(fields[0].value);
+  if (!match) return null;
+  return `the file uses a ${match[0] === ';' ? 'semicolon' : 'tab'} as its delimiter, not a comma. Export it again with commas, or, if it really has one column, put the header in double quotes`;
+}
+
+// The header of a one-column file keeps its quotes around a semicolon or a tab, so the next
+// run does not read that character as the delimiter.
+function headerNeedsQuotes(header) {
+  return header.length === 1 && /[;\t]/.test(header[0]);
 }
 
 function writeCsv(rows, eol, finalNewline) {
-  const body = rows.map((row) => row.map(formatCsvField).join(',')).join(eol);
+  const body = rows
+    .map((row, r) =>
+      row
+        .map((value) =>
+          csvNeedsQuotes(value) || (r === 0 && headerNeedsQuotes(row))
+            ? quoteCsvField(value)
+            : value,
+        )
+        .join(','),
+    )
+    .join(eol);
   return finalNewline ? body + eol : body;
+}
+
+// ---------------------------------------------------------------------------
+// Block scanner
+
+const SCAN_ITEM_RE = /^(?:[*+-]|(\d{1,9})[.)])(?=[ \t]|$)/;
+const SCAN_FENCE_RE = /^(`{3,}|~{3,})(.*)$/;
+const SCAN_BREAK_RE = /^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const SCAN_DEFINITION_RE =
+  /^\[(?:[^[\]\\]|\\.)+\]:[ \t]*(?:<[^<>]*>|[^\s<]\S*)(?:[ \t]+("[^"]*"|'[^']*'|\([^()]*\)))?$/;
+const SCAN_TITLE_RE = /^(?:"[^"]*"|'[^']*'|\([^()]*\))$/;
+// The start and the end of each kind of HTML block, in the order of the CommonMark list.
+// A `null` end means that the block runs to the next blank line.
+const SCAN_HTML = [
+  [
+    /^<(?:script|pre|style|textarea)(?:[\s>]|$)/i,
+    /<\/(?:script|pre|style|textarea)>/i,
+  ],
+  [/^<!--/, /-->/],
+  [/^<\?/, /\?>/],
+  [/^<![A-Za-z]/, />/],
+  [/^<!\[CDATA\[/, /\]\]>/],
+  [
+    /^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:\s|\/?>|$)/i,
+    null,
+  ],
+];
+// A line that holds one complete tag starts an HTML block too, but not inside a paragraph.
+const SCAN_TAG_RE =
+  /^(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:@#][\w.:@-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*\/?>|<\/[A-Za-z][A-Za-z0-9-]*\s*>)\s*$/;
+
+// Turn leading tabs into spaces, with tab stops every 4 columns, for text at `column`.
+function expandIndent(text, column) {
+  const [lead] = /^[ \t]*/.exec(text);
+  if (!lead.includes('\t')) return text;
+  let width = 0;
+  for (const ch of lead) width += ch === '\t' ? 4 - ((column + width) % 4) : 1;
+  return ' '.repeat(width) + text.slice(lead.length);
+}
+
+// Report the block that holds each line, as CommonMark parses blocks, so code and HTML are
+// never read as prose, also inside list items and blockquotes.
+// Each line gets { kind, text, depth, start }:
+// * kind: 'blank', 'fence', 'code' (an indented code block), 'html', 'heading', 'setext' (an
+//   underline), 'break' (a thematic break or a `:::` line), 'text', or 'front' (before `from`).
+// * text: the line after its list and quote markers. depth: how many of them hold the line.
+// * start: the index of the first line of the fence, the HTML block, or the paragraph. For an
+//   underline, it is the first line of the heading text, after any link definitions.
+// `unclosed` is the index of a top-level fence or HTML block that is never closed, or -1.
+function scanBlocks(lines, from = 0) {
+  const blocks = [];
+  let open = []; // The list items ({ width }) and quotes ({ quote }) that hold the line.
+  let leaf = null; // The open fence, indented code, HTML block, or paragraph.
+  for (let i = 0; i < lines.length; i += 1) {
+    if (i < from) {
+      blocks.push({ kind: 'front', text: lines[i], depth: 0, start: 0 });
+      continue;
+    }
+    let column = 0;
+    let text = expandIndent(lines[i], 0);
+    const take = (count) => {
+      column += count;
+      text = expandIndent(text.slice(count), column);
+    };
+    const indent = () => /^ */.exec(text)[0].length;
+    const isBlank = () => /^[ \t]*$/.test(text);
+    const add = (kind, start = i) =>
+      blocks.push({ kind, text, depth: open.length, start });
+
+    // Find the open containers that still hold this line.
+    let held = 0;
+    for (; held < open.length; held += 1) {
+      const container = open[held];
+      if (container.quote) {
+        if (indent() > 3 || text[indent()] !== '>') break;
+        take(indent() + 1);
+        if (text[0] === ' ') take(1);
+      } else if (isBlank()) {
+        if (container.empty) break;
+        take(Math.min(indent(), container.width));
+      } else if (indent() >= container.width) {
+        take(container.width);
+        container.empty = false;
+      } else break;
+    }
+    const inside = held === open.length;
+    // Only a paragraph can go on without the markers of its containers.
+    if (!inside && !leaf?.paragraph) leaf = null;
+
+    if (leaf?.fence) {
+      add('fence', leaf.start);
+      const close = SCAN_FENCE_RE.exec(text.trimStart());
+      if (
+        close &&
+        indent() <= 3 &&
+        close[1][0] === leaf.fence[0] &&
+        close[1].length >= leaf.fence.length &&
+        /^[ \t]*$/.test(close[2])
+      ) {
+        leaf = null;
+      }
+      continue;
+    }
+    if (leaf?.html && (leaf.end || !isBlank())) {
+      add('html', leaf.start);
+      if (leaf.end?.test(text)) leaf = null;
+      continue;
+    }
+    if (isBlank()) {
+      open = open.slice(0, held);
+      if (!leaf?.code) leaf = null;
+      add('blank');
+      continue;
+    }
+    if (leaf?.code && indent() > 3) {
+      add('code', leaf.start);
+      continue;
+    }
+
+    // A title may follow its link definition on the next line.
+    if (leaf?.untitled && inside && SCAN_TITLE_RE.test(text.trim())) {
+      add('text');
+      leaf = { paragraph: true, start: i + 1, untitled: false };
+      continue;
+    }
+    // After link definitions alone, the next line starts a new block.
+    let paragraph = leaf?.paragraph && leaf.start < i ? leaf : null;
+    leaf = null;
+    // A new block closes the open paragraph, and the containers that do not hold the line.
+    const begin = () => {
+      open = open.slice(0, held);
+      paragraph = null;
+    };
+    while (blocks.length === i) {
+      const pad = indent();
+      const body = text.slice(pad);
+      if (pad > 3) {
+        if (paragraph) break;
+        begin();
+        add('code');
+        leaf = { code: true, start: i };
+        break;
+      }
+      const fence = SCAN_FENCE_RE.exec(body);
+      const html = SCAN_HTML.find(([start]) => start.test(body));
+      const item = SCAN_ITEM_RE.exec(body);
+      const isEmptyItem =
+        item !== null && /^[ \t]*$/.test(body.slice(item[0].length));
+      if (body[0] === '>') {
+        begin();
+        take(pad + 1);
+        if (text[0] === ' ') take(1);
+        open.push({ quote: true });
+        held = open.length;
+        if (isBlank()) add('blank');
+      } else if (/^#{1,6}(?:[ \t]|$)/.test(body)) {
+        begin();
+        add('heading');
+      } else if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) {
+        begin();
+        add('fence');
+        leaf = { fence: fence[1], start: i };
+      } else if (html || (!paragraph && SCAN_TAG_RE.test(body))) {
+        begin();
+        add('html');
+        const end = html?.[1] ?? null;
+        if (!end?.test(body)) leaf = { html: true, end, start: i };
+      } else if (paragraph && inside && /^(?:=+|-+)[ \t]*$/.test(body)) {
+        add('setext', paragraph.start);
+        paragraph = null;
+      } else if (SCAN_BREAK_RE.test(body) || body.startsWith(':::')) {
+        begin();
+        add('break');
+      } else if (
+        item &&
+        // Only a bullet or a 1 with text after it can start a list inside a paragraph.
+        !(paragraph && inside && (isEmptyItem || Number(item[1] ?? 1) !== 1))
+      ) {
+        begin();
+        take(pad + item[0].length);
+        const gap = indent();
+        const padding = isEmptyItem || gap > 4 ? 1 : gap;
+        take(Math.min(gap, padding));
+        open.push({
+          width: pad + item[0].length + padding,
+          empty: isEmptyItem,
+        });
+        held = open.length;
+        if (isEmptyItem) add('blank');
+      } else break;
+    }
+    if (blocks.length > i) continue;
+
+    // Paragraph text. Link definitions at its start are not part of the paragraph.
+    if (!paragraph) {
+      begin();
+      paragraph = { paragraph: true, start: i, untitled: false };
+    }
+    if (paragraph.start === i) {
+      const definition = SCAN_DEFINITION_RE.exec(text.trim());
+      if (definition) paragraph.start = i + 1;
+      paragraph.untitled = definition !== null && !definition[1];
+    }
+    leaf = paragraph;
+    add('text', Math.min(paragraph.start, i));
+  }
+  const unclosed =
+    leaf && open.length === 0 && (leaf.fence || leaf.end) ? leaf.start : -1;
+  return { blocks, unclosed };
 }
 
 // ---------------------------------------------------------------------------
 // Markdown tables
 
 const DELIMITER_RE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
-// A fence line: indent, a run of 3 or more backticks or tildes, and the info string.
-const FENCE_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
-const LIST_ITEM_RE = /^([ \t]*)([*+-]|\d{1,9}[.)])([ \t]+|$)/;
 const BR_RE = /<br\s*\/?>/gi;
 // Blocks that end a GFM table when they start right after it: a block quote, an ATX heading,
 // a thematic break, a list item, and an HTML block of CommonMark types 1 to 6.
@@ -328,54 +607,14 @@ function indentWidth(line) {
   return width;
 }
 
-// A fence opens with 3 or more backticks or tildes, indented at most 3 columns past `base`,
-// the content column of the list item that holds the line (0 outside a list).
-// A backtick fence's info string cannot contain a backtick, so a line that starts with a
-// code span such as ```js``` does not open a fence.
-function fenceOpen(line, base = 0) {
-  const m = FENCE_RE.exec(line);
-  if (!m || indentWidth(line) - base > 3) return null;
-  if (m[2][0] === '`' && m[3].includes('`')) return null;
-  return { char: m[2][0], length: m[2].length, base };
-}
-
-function isFenceClose(line, fence) {
-  const m = FENCE_RE.exec(line);
-  return (
-    m !== null &&
-    /^[ \t]*$/.test(m[3]) &&
-    m[2][0] === fence.char &&
-    m[2].length >= fence.length &&
-    indentWidth(line) - fence.base <= 3
-  );
-}
-
-// Follows the content columns of open list items, so a fence inside a list item may be
-// indented up to 3 columns past the item's content column, as CommonMark allows.
-// Call it on each line outside a fence; it returns the content column that holds the line.
-function createListTracker() {
-  const columns = [];
-  return (line) => {
-    if (line.trim() === '') return columns.at(-1) ?? 0;
-    const indent = indentWidth(line);
-    while (columns.length > 0 && indent < columns.at(-1)) columns.pop();
-    const base = columns.at(-1) ?? 0;
-    const item = LIST_ITEM_RE.exec(line);
-    if (item && indent - base <= 3) {
-      const gap = item[3] === '' ? 1 : item[3].replace(/\t/g, '    ').length;
-      columns.push(indent + item[2].length + (gap > 4 ? 1 : gap));
-    }
-    return base;
-  };
-}
-
 // GFM continues a table with every non-blank line until another block starts, so a line of
 // plain text right after a table is a row with one cell, not a paragraph.
 function isTableRow(line, tableIndent) {
   if (line.trim() === '') return false;
   // Four or more columns deeper than the table starts an indented code block.
   if (indentWidth(line) - indentWidth(tableIndent) >= 4) return false;
-  if (fenceOpen(line.trimStart())) return false;
+  const fence = SCAN_FENCE_RE.exec(line.trimStart());
+  if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) return false;
   return !BLOCK_START_RE.test(line.trimStart());
 }
 
@@ -432,11 +671,27 @@ function brToLineBreak(cell) {
   return out + cell.slice(last).replace(BR_RE, '\n');
 }
 
+// Inside inline code, `\|` shows its backslash everywhere except in a table cell.
+function unescapeCodePipes(cell) {
+  let out = '';
+  let last = 0;
+  for (const [start, end] of codeSpans(cell)) {
+    out +=
+      cell.slice(last, start) + cell.slice(start, end).replaceAll('\\|', '|');
+    last = end;
+  }
+  return out + cell.slice(last);
+}
+
+// Drop the spaces and tabs around a cell. Other spaces, such as a full-width or a no-break
+// space, are cell text.
+function trimCell(text) {
+  return text.replace(/^[ \t]+|[ \t]+$/g, '');
+}
+
 // Split a table row into raw cell strings. Escaped pipes stay escaped.
 function splitRow(line) {
-  let s = line.trim();
-  if (s.startsWith('|')) s = s.slice(1);
-  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+  const s = line.replace(/^\s*\|/, '').replace(/(^|[^\\])\|\s*$/, '$1');
   const cells = [];
   let current = '';
   for (let i = 0; i < s.length; i += 1) {
@@ -451,27 +706,20 @@ function splitRow(line) {
     }
   }
   cells.push(current);
-  return cells.map((cell) => cell.trim());
+  return cells.map(trimCell);
 }
 
-// Find every GFM table outside fenced code blocks.
+// Find every GFM table outside code blocks and HTML blocks, such as comments.
 function findTables(lines) {
   const tables = [];
-  let fence = null;
-  const listBase = createListTracker();
+  const { blocks } = scanBlocks(lines);
+  const isCode = (i) => ['fence', 'code', 'html'].includes(blocks[i].kind);
   for (let i = 0; i < lines.length; i += 1) {
-    if (fence) {
-      if (isFenceClose(lines[i], fence)) fence = null;
-      continue;
-    }
-    const opener = fenceOpen(lines[i], listBase(lines[i]));
-    if (opener) {
-      fence = opener;
-      continue;
-    }
     const next = lines[i + 1];
     if (
       next === undefined ||
+      isCode(i) ||
+      isCode(i + 1) ||
       !hasUnescapedPipe(lines[i]) ||
       !next.includes('|') ||
       !DELIMITER_RE.test(next)
@@ -651,10 +899,17 @@ function selectColumns(header, rows, spec) {
 // ---------------------------------------------------------------------------
 // Commands
 
+// The CSV value of a Markdown table cell.
+function cellToValue(cell) {
+  return brToLineBreak(cell.replaceAll('\\|', '|'));
+}
+
 function csvToMd(text, options) {
   const { records, problems } = parseCsv(text);
   dropTrailingBlankRecords(records);
   if (records.length === 0) throw new InputError('no CSV rows found');
+  const delimiter = findOtherDelimiter(records);
+  if (delimiter) throw new DataError(`${delimiter}.`);
   if (problems.length > 0) {
     throw new DataError(
       `${problems.map((p) => `line ${p.line}: ${p.message}`).join('; ')}. Run lint-csv first.`,
@@ -681,12 +936,18 @@ function csvToMd(text, options) {
   let breaks = 0;
   // A Markdown table cell drops leading and trailing spaces, so trim them and say where.
   const trimmed = [];
+  // A `<br>` that is already in the value, and a line break inside inline code, read back as
+  // something else, so say where they are.
+  const lossy = [];
   const toCell = (value, row, column) => {
     pipes += (value.match(/\|/g) ?? []).length;
     breaks += (value.match(/\r\n|\r|\n/g) ?? []).length;
     const cell = value.replace(/\r\n|\r|\n/g, '<br>').replaceAll('|', '\\|');
-    const bare = cell.replace(/^[ \t]+|[ \t]+$/g, '');
+    const bare = trimCell(cell);
     if (bare !== cell) trimmed.push(`row ${row} column ${column + 1}`);
+    if (cellToValue(cell) !== value.replace(/\r\n|\r/g, '\n')) {
+      lossy.push(`row ${row} column ${column + 1}`);
+    }
     return bare;
   };
   const header = selected.header.map((value, c) => toCell(value, 1, c));
@@ -707,15 +968,19 @@ function csvToMd(text, options) {
       `⚠️ Trimmed leading or trailing spaces from ${trimmed.length} cell(s), because a Markdown table cell cannot keep them: ${trimmed.join(', ')}.`,
     );
   }
+  if (lossy.length > 0) {
+    console.error(
+      `⚠️ ${lossy.length} cell(s) hold a literal <br> or a line break inside inline code, so md-to-csv would not give back the same value: ${lossy.join(', ')}.`,
+    );
+  }
 }
 
 function mdToCsv(text, options) {
   const { table } = pickTable(text, options.table);
   const rows = normalizeRowWidths(table);
-  const toValue = (cell) => brToLineBreak(cell.replaceAll('\\|', '|'));
   const selected = selectColumns(
-    table.header.map(toValue),
-    rows.map((row) => row.map(toValue)),
+    table.header.map(cellToValue),
+    rows.map((row) => row.map(cellToValue)),
     options.columns,
   );
   emit(
@@ -735,16 +1000,18 @@ function tableToList(table, noHeader) {
   const rows = normalizeRowWidths(table);
   const headerHasText = table.header.some((cell) => cell !== '');
   const useHeader = !noHeader && headerHasText;
-  const dataRows = noHeader ? [table.header, ...rows] : rows;
+  const header = table.header.map(unescapeCodePipes);
+  const dataRows = (noHeader ? [table.header, ...rows] : rows).map((row) =>
+    row.map(unescapeCodePipes),
+  );
   if (dataRows.length === 0) throw new InputError('the table has no data rows');
   const lines = [];
   for (const row of dataRows) {
     row.forEach((cell, c) => {
       const bullet = c === 0 ? '* ' : '  * ';
       let text = cell;
-      if (useHeader && table.header[c] !== '') {
-        text =
-          cell === '' ? `${table.header[c]}:` : `${table.header[c]}: ${cell}`;
+      if (useHeader && header[c] !== '') {
+        text = cell === '' ? `${header[c]}:` : `${header[c]}: ${cell}`;
       }
       lines.push(table.indent + (bullet + text).trimEnd());
     });
@@ -823,7 +1090,8 @@ function lintCsv(input, options, file) {
     addFix(`Normalized line endings to ${eol === '\n' ? 'LF' : 'CRLF'}.`);
   }
 
-  const rows = records.map((record) =>
+  const delimiter = findOtherDelimiter(records);
+  const rows = records.map((record, r) =>
     record.fields.map((field) => {
       let value = field.value;
       if (!field.quoted) {
@@ -838,9 +1106,12 @@ function lintCsv(input, options, file) {
         addFix('Replaced curly quotes with straight quotes.');
         value = straight;
       }
-      if (field.quoted && !csvNeedsQuotes(value)) {
+      const needsQuotes =
+        csvNeedsQuotes(value) ||
+        (r === 0 && record.fields.length === 1 && headerNeedsQuotes([value]));
+      if (field.quoted && !needsQuotes) {
         addFix('Removed quotes that the values do not need.');
-      } else if (!field.quoted && csvNeedsQuotes(value)) {
+      } else if (!field.quoted && needsQuotes) {
         addFix('Quoted values that contain a comma, quote, or line break.');
       }
       return value;
@@ -876,14 +1147,22 @@ function lintCsv(input, options, file) {
   const hadFinalNewline = /\r?\n$/.test(text);
   if (finalNewline && !hadFinalNewline) addFix('Added a final newline.');
   if (!finalNewline && hadFinalNewline) addFix('Removed the final newline.');
-  const changed = hadBom || output !== text;
+  const changed = !delimiter && (hadBom || output !== text);
   if (changed && fixes.length === 0) addFix('Normalized CSV formatting.');
+  if (delimiter) {
+    // The columns were never split, so nothing else in this report is true.
+    fixes.length = 0;
+    warnings.length = 0;
+    errors.length = 0;
+    errors.push({ row: null, line: records[0].line, message: delimiter });
+  }
 
   const target = options.write ? file : options.out;
   // A row problem means the parser may have merged or split rows, so writing the
   // normalized output could corrupt the file. Write nothing until the rows are fixed.
   const blocked = Boolean(target) && errors.length > 0;
-  const written = Boolean(target) && changed && !blocked;
+  // --out names a new file, so it is written even when the input is already clean.
+  const written = Boolean(target) && !blocked && (changed || !options.write);
   if (written) writeOutput(target, output);
 
   if (options.json) {
@@ -891,7 +1170,7 @@ function lintCsv(input, options, file) {
       `${JSON.stringify({ file: file ?? null, changed, written, fixes, errors, warnings }, null, 2)}\n`,
     );
   } else {
-    if (!target && !options.check) process.stdout.write(output);
+    if (!target && !options.check && !delimiter) process.stdout.write(output);
     const name = file ?? 'stdin';
     if (written) console.error(`✅ Wrote ${target}`);
     for (const fix of fixes) {
@@ -906,14 +1185,16 @@ function lintCsv(input, options, file) {
     }
     if (!changed && errors.length === 0) {
       console.error(`✅ ${name} is clean.`);
-    } else if (errors.length > 0) {
+    } else if (errors.length > 0 && !delimiter) {
       console.error(
         `❌ ${errors.length} row problem(s) need a manual fix; lint-csv does not guess repairs.`,
       );
     }
     if (blocked) {
       console.error(
-        `⚠️ Did not write ${target}: fix the row problems by hand, then run lint-csv again.`,
+        delimiter
+          ? `⚠️ Did not write ${target}.`
+          : `⚠️ Did not write ${target}: fix the row problems by hand, then run lint-csv again.`,
       );
     }
   }
@@ -967,6 +1248,19 @@ function main() {
   if (values.write && values.out) usageError('use --write or --out, not both');
   if (values.check && (values.write || values.out)) {
     usageError('--check does not write files; drop --write or --out');
+  }
+
+  // lint-csv may name its input, because the result is the same file with its fixes.
+  if (
+    command !== 'lint-csv' &&
+    values.out &&
+    file &&
+    file !== '-' &&
+    isSameFile(file, values.out)
+  ) {
+    usageError(
+      `--out ${values.out} is the input file, and the result would replace all of it; name another file${command === 'md-to-list' ? ', or use --write to replace only the table' : ''}`,
+    );
   }
 
   const options = { ...values, table: 1 };
