@@ -113,7 +113,7 @@ Check auth status:
 gh auth status
 ```
 
-Expected output:
+Expected output in a terminal:
 
 ```text
 github.com
@@ -181,7 +181,10 @@ This prints the 10 most recent commits with date, author, and first line of the 
 gh pr list
 ```
 
-Expected output:
+`gh pr list`, `gh issue list`, and `gh release list` stop at 30 entries, and `gh run list` stops at 20, without saying so when the output is piped.
+Add `--limit <n>` to list more, and treat a list that is exactly that long as incomplete.
+
+Expected output in a terminal:
 
 ```text
 Showing 3 of 3 open pull requests in owner/repo
@@ -192,6 +195,8 @@ ID    TITLE                  BRANCH           CREATED AT
 #10   Update README          docs/readme      about 3 days ago
 ```
 
+When the output is piped or read by an agent, every `gh` list command prints only tab-separated rows, with no headings.
+
 
 ##### View all comments on a PR
 
@@ -199,7 +204,8 @@ ID    TITLE                  BRANCH           CREATED AT
 gh pr view 12 --comments
 ```
 
-This prints the PR description followed by every comment, with author and timestamp.
+In a terminal, this prints the PR description followed by every comment.
+When the output is piped or read by an agent, it prints only the comments, so run `gh pr view 12` as well for the description.
 It leaves out inline review comments and their resolved state; use the `gh-pr-reporter` skill for a report of every comment.
 
 
@@ -223,7 +229,7 @@ gh issue list
 
 Add `--label bug` or `--assignee @me` to filter.
 
-Expected output:
+Expected output in a terminal:
 
 ```text
 Showing 5 of 5 open issues in owner/repo
@@ -243,7 +249,7 @@ ID    TITLE                     LABELS     UPDATED
 gh release list --limit 5
 ```
 
-Expected output:
+Expected output in a terminal:
 
 ```text
 TITLE     TAG       PUBLISHED
@@ -260,7 +266,7 @@ gh run list --limit 5
 
 To find out why a check failed and fix it, use the `gh-fix-ci` skill instead.
 
-Expected output:
+Expected output in a terminal:
 
 ```text
 STATUS  TITLE             WORKFLOW    BRANCH   EVENT   ID          ELAPSED  AGE
@@ -295,19 +301,20 @@ STATUS  TITLE             WORKFLOW    BRANCH   EVENT   ID          ELAPSED  AGE
 
 #### Pull requests
 
-| Action                       | Command                          |
-| ---------------------------- | -------------------------------- |
-| List open PRs                | `gh pr list`                     |
-| View PR details and comments | `gh pr view <number> --comments` |
-| Check out PR locally         | `gh pr checkout <number>`        |
-| Create PR (write)            | Use the `gh-pr-generator` skill  |
+| Action               | Command                                           |
+| -------------------- | ------------------------------------------------- |
+| List open PRs        | `gh pr list` (add `--limit <n>` for more than 30) |
+| View PR description  | `gh pr view <number>`                             |
+| View PR comments     | `gh pr view <number> --comments`                  |
+| Check out PR locally | `gh pr checkout <number>`                         |
+| Create PR (write)    | Use the `gh-pr-generator` skill                   |
 
 
 #### Issues
 
 | Action                     | Command                                                     |
 | -------------------------- | ----------------------------------------------------------- |
-| List open issues           | `gh issue list`                                             |
+| List open issues           | `gh issue list` (add `--limit <n>` for more than 30)        |
 | List issues by label       | `gh issue list --label bug`                                 |
 | List issues assigned to me | `gh issue list --assignee @me`                              |
 | Create issue (write)       | `gh issue create --title "Title" --body "Body" --label bug` |
@@ -420,7 +427,8 @@ gh pr list
 # Check out PR #12 locally
 gh pr checkout 12
 
-# View the PR description and existing comments
+# View the PR description, then the existing comments
+gh pr view 12
 gh pr view 12 --comments
 
 # View the diff
