@@ -5,7 +5,8 @@
 // * Purpose: Apply a Figma re-pull to an existing sync CSV (Key, English, Status, Figma ID, Figma URL), updating only the rows whose Figma ID is already in the file - overwrites Pulled/Pushed rows with the current Figma values, never touches TODO: rows (their conflicts are reported so the user can decide), removes rows whose layer is now named a skip marker ({skip}/{userInput}) or is not effectively visible, keeps rows whose layer was deleted in Figma, and lists new text layers as candidates without importing them unless --import says so.
 // * Untouched rows are preserved byte-for-byte; only updated, reset, or inserted rows are re-encoded. Row order is preserved (a user re-sort in a spreadsheet survives the refresh).
 // * New text layers can only come from a root scan: the by-ID fetch (--rows) returns only IDs already in the CSV, so pass the scan of the root node (recorded in the <name>.source.json file that build-csv.mjs writes) with --scan. Without --scan the script warns that new layers were not looked for.
-// * One file per CSV: a CSV whose rows already give more than one Figma file key (a branch URL's branch key counts as its own file key) is refused with exit 1. When --url gives a different URL prefix (for example, the branch of the main file), every row's Figma URL moves to it, TODO rows and kept rows included, and the source file's url and fileKey move with it, so the file never mixes two files.
+// * A row marked Pulled or Pushed is overwritten even when a person edited it without setting TODO:, because the CSV keeps no pulled baseline. The script therefore prints the CSV text and the Figma text of every updated row, so the user can keep an edit by setting its Status to TODO: first.
+// * One file per CSV: a CSV whose rows already give more than one Figma file key (a branch URL's branch key counts as its own file key) is refused with exit 1, unless --url says which file to keep. When --url gives a different URL prefix (for example, the branch of the main file), every row's Figma URL moves to it, TODO rows and kept rows included, and the source file's url and fileKey move with it, so the file never mixes two files.
 // * Line endings: a rewrite joins the records with the file's own record terminator (CRLF or LF) and keeps a missing final line break missing. When no row changes, the file is not written at all, so its bytes stay the same.
 // Usage:
 //   node <skill-dir>/scripts/refresh-csv.mjs target.csv --rows rows.json --scan scan.json [--import none|all|id1,id2] [--url <figma-url>] [--report report.json] [--dry-run]
@@ -13,8 +14,9 @@
 // Output:
 // * Rewrites the CSV in place when a row changes (skipped with --dry-run; the report is still produced). With a new --url prefix, also rewrites the url and fileKey of the source file.
 // * Optional --report JSON: { csv, dryRun, changed, urlPrefix, scanned, source, updated, statusReset, urlOnly, urlRewritten, upToDate, todoConflicts, todoInSync, removedSkipMarkers, removedHidden, unresolved, unfetched, variableBound, newCandidates, imported, skippedNew }.
-// * Summary on stdout listing conflicts and new-layer candidates for the user to decide on. Exit codes: 0 success, 1 CSV or payload validation failure (including rows that already name more than one Figma file), 2 invalid arguments or unreadable file.
+// * Summary on stdout listing the updated rows with their old and new text, and conflicts and new-layer candidates for the user to decide on. Exit codes: 0 success, 1 CSV or payload validation failure (including rows that already name more than one Figma file, without --url), 2 invalid arguments or unreadable file.
 // Version history:
+// * v1.5 - 2026-12-17 - Print the old and new text of every updated row; let --url resolve a CSV whose rows name more than one Figma file, and stop suggesting build-csv.mjs --force for it; refuse a --url that is not a full Figma file URL; warn when the source file names another file than the rows (--url moves it too) and when a payload holds fewer or more rows than its own count.
 // * v1.4 - 2026-12-08 - Refuse a CSV whose rows already name more than one Figma file; with a new --url prefix, move every row's URL (TODO and kept rows included) and the source file to it; keep the file's record terminator, and leave the file unwritten when no row changes.
 // * v1.3 - 2026-12-08 - Add --scan for the root-scan payload, the only source of new text layers, and warn when it is missing; report the root node from the source file.
 // * v1.2 - 2026-12-02 - Generalized for use as a standalone skill: usage lines use <skill-dir> paths and generic file names.
@@ -26,8 +28,10 @@ import { parseArgs } from 'node:util';
 import {
   SKIP_MARKERS,
   buildNodeUrl,
+  countMismatch,
   encodeCsvRow,
   extractFileKey,
+  isFigmaFileUrl,
   lineEndingOf,
   normalizeRows,
   parseSyncCsv,
@@ -57,20 +61,25 @@ Options:
                    imports every candidate, or a comma-separated ID list
                    imports exactly those. Imported rows are inserted at
                    their Figma reading-order position.
-  --url <url>      Override the deep-link URL prefix. By default it is
-                   derived from the first Figma URL cell in the CSV. When
-                   the prefix differs from the CSV's (for example, the
-                   branch of the main file), every row's Figma URL moves
-                   to it, TODO rows included, and so do the url and
-                   fileKey of the source file, so the CSV never mixes two
-                   files.
+  --url <url>      Override the deep-link URL prefix with the one of this full
+                   Figma file URL. By default it is derived from the first
+                   Figma URL cell in the CSV. When the prefix differs from
+                   the CSV's (for example, the branch of the main file),
+                   every row's Figma URL moves to it, TODO rows included,
+                   and so do the url and fileKey of the source file, so the
+                   CSV never mixes two files. It also resolves a CSV whose
+                   rows name more than one file: pass the file to keep, and
+                   fetch --rows from that file.
   --report <file>  Also write a JSON report for the chat summary.
   --dry-run        Do not write the CSV; still print and write the report.
   --help, -h       Show this message.
 
 Refresh rules:
   - Pulled/Pushed rows: Key/English/Figma URL are overwritten with the
-    current Figma values and Status is set back to Pulled.
+    current Figma values and Status is set back to Pulled. The old and new
+    text of each one is printed, because an edit made without setting TODO:
+    looks the same as older Figma text. To keep such an edit, set the row's
+    Status to TODO: and re-run.
   - TODO: rows are never overwritten; differences are reported as conflicts.
   - Rows whose layer is now named ${SKIP_MARKERS.join(' or ')} are removed
     (kept and reported as a conflict when the row is TODO:).
@@ -82,14 +91,15 @@ Refresh rules:
   - Rows whose ID is absent from the payload entirely are kept and reported
     as unfetched - re-run the fetch for those IDs.
   - A CSV whose rows already name more than one Figma file (a branch key
-    counts as its own file key) is refused; nothing is written.
+    counts as its own file key) is refused without --url; nothing is
+    written.
   - A rewrite keeps the file's record terminator (CRLF or LF). When no row
     changes, the file is not written.
 
 Exit codes:
   0  Success (conflicts and candidates are report content, not failures).
   1  CSV or payload validation failure, or rows that already name more
-     than one Figma file.
+     than one Figma file without --url.
   2  Invalid arguments or unreadable file.`;
 
 function fail(message, code) {
@@ -131,6 +141,12 @@ if (!opts.rows) {
   console.error(USAGE);
   process.exit(2);
 }
+if (opts.url !== undefined && !isFigmaFileUrl(opts.url)) {
+  fail(
+    `--url must be a full Figma file URL, such as https://www.figma.com/design/<fileKey>/<fileName>: ${opts.url}`,
+    2,
+  );
+}
 const csvPath = positionals[0];
 const dryRun = opts['dry-run'];
 
@@ -145,10 +161,7 @@ if (csv.errors.length > 0) {
   for (const err of csv.errors) {
     console.error(`❌ ${csvPath}:${err.line}: ${err.message}`);
   }
-  fail(
-    `${csvPath} failed validation - fix the file (or re-pull it with build-csv.mjs --force) before refreshing.`,
-    1,
-  );
+  fail(`${csvPath} failed validation - fix the file before refreshing.`, 1);
 }
 for (const w of csv.warnings) {
   console.error(`⚠️ ${csvPath}:${w.line}: ${w.message}`);
@@ -156,7 +169,8 @@ for (const w of csv.warnings) {
 
 // One file per CSV: a branch keeps its main file's node IDs, so rows on two
 // files cannot be told apart by ID and would be refreshed from (and pushed
-// to) the wrong file.
+// to) the wrong file. With --url the user said which file it belongs to, and
+// every row moves to that file below.
 const rowsByFileKey = new Map();
 for (const r of csv.rows) {
   const key = extractFileKey(r.url);
@@ -172,9 +186,15 @@ if (rowsByFileKey.size > 1) {
       return `${key} (line ${shown}${more})`;
     })
     .join('; ');
-  fail(
-    `${csvPath}: the rows name ${rowsByFileKey.size} Figma files: ${listing}. Ask the user which file the CSV belongs to, and re-pull it from that file with build-csv.mjs --force, or move the other rows' Figma URL cells to that file, before refreshing.`,
-    1,
+  const problem = `${csvPath}: the rows name ${rowsByFileKey.size} Figma files: ${listing}.`;
+  if (!opts.url) {
+    fail(
+      `${problem} Ask the user which file the CSV belongs to, fetch the rows from that file, and re-run with --url <that file's URL>, which moves every row to it.`,
+      1,
+    );
+  }
+  console.error(
+    `⚠️ ${problem} Every row moves to ${extractFileKey(opts.url)} (--url).`,
   );
 }
 
@@ -192,6 +212,12 @@ function payloadRows(path) {
     fail(
       `Invalid pull payload in ${path}: rows JSON must be an array of rows or an object with a "rows" array (the use_figma payload)`,
       1,
+    );
+  }
+  const lost = countMismatch(payload);
+  if (lost) {
+    console.error(
+      `⚠️ ${path} states ${lost.stated} row(s) but holds ${lost.actual}, so it is not the full use_figma result. Save the result again, or treat the missing layers as not looked for.`,
     );
   }
   return list;
@@ -214,9 +240,11 @@ for (const w of normalized.warnings) console.error(`⚠️ ${w}`);
 // The source file written by build-csv.mjs records the root node to scan.
 const sourcePath = sourcePathOf(csvPath);
 let source = null;
+let sourceFileKey = null;
 try {
   const raw = JSON.parse(readFileSync(sourcePath, 'utf8'));
   source = { path: sourcePath, rootId: raw?.rootId ?? null };
+  sourceFileKey = raw?.fileKey ?? null;
 } catch {
   // No source file: a CSV built before it existed, or by hand.
 }
@@ -242,6 +270,24 @@ if (!urlPrefix) {
 if (rowPrefixes.size > 1 && !moveAllUrls) {
   console.error(
     `⚠️ The CSV mixes ${rowPrefixes.size} different URL prefixes; refreshed rows all use: ${urlPrefix}`,
+  );
+}
+
+// The source file tells the next refresh which file to fetch from, so it must
+// name the same file as the rows. --url moves it together with them.
+const targetFileKey = extractFileKey(urlPrefix);
+const moveSource =
+  Boolean(opts.url) &&
+  source !== null &&
+  (moveAllUrls || sourceFileKey !== targetFileKey);
+if (
+  !opts.url &&
+  sourceFileKey &&
+  targetFileKey &&
+  sourceFileKey !== targetFileKey
+) {
+  console.error(
+    `⚠️ ${sourcePath} names file ${sourceFileKey}, but the rows name ${targetFileKey}. Check which file the --rows payload was fetched from, and re-run with --url <the file the CSV belongs to>, which makes both agree.`,
   );
 }
 
@@ -478,7 +524,7 @@ const changed =
 
 // The source file follows the rows to the new file.
 let sourceMoved = null;
-if (moveAllUrls && source) {
+if (moveSource) {
   try {
     const raw = JSON.parse(readFileSync(sourcePath, 'utf8'));
     sourceMoved = {
@@ -556,10 +602,23 @@ if (moveAllUrls) {
   console.log(
     `🔗 Every row's Figma URL now uses ${urlPrefix} (${urlRewritten.length} kept row(s) moved, TODO rows included)${sourceMoved ? `, and ${sourcePath} names the same file` : ''}.`,
   );
+} else if (sourceMoved) {
+  console.log(`🔗 ${sourcePath} now names the same file as the rows.`);
 }
 console.log(
   `✅ ${updated.length} updated, ${statusReset.length} status reset to Pulled, ${urlOnly.length} URL-only, ${upToDate} already up to date, ${todoInSync.length} TODO row(s) already matching Figma.`,
 );
+if (updated.length > 0) {
+  const full = (s) => String(s).replaceAll('\n', '\\n');
+  console.log(
+    `⚠️ ${updated.length} row(s) ${dryRun ? 'would be' : 'were'} overwritten with the current Figma copy. The CSV text may be older Figma text or an edit made without setting TODO: - ask the user, and set the Status of a row to keep to TODO:${dryRun ? '' : ' (restore its text first)'}:`,
+  );
+  for (const u of updated) {
+    console.log(`   - ${u.id} (line ${u.line}, ${u.old.status})`);
+    console.log(`     CSV:   ${full(u.old.key)}: ${full(u.old.english)}`);
+    console.log(`     Figma: ${full(u.new.key)}: ${full(u.new.english)}`);
+  }
+}
 if (todoConflicts.length > 0) {
   console.log(
     `⚠️ ${todoConflicts.length} TODO: row(s) differ from Figma and were NOT overwritten - ask the user to keep the local edit or take the Figma value:`,

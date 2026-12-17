@@ -9,6 +9,7 @@
 // Output:
 // * Exports parsing and encoding helpers for the sibling scripts. Running the file directly prints a short notice and exits 0.
 // Version history:
+// * v1.7 - 2026-12-17 - parseSyncCsv reports a TODO row whose Figma URL names another layer than its Figma ID as an error instead of a warning; add isFigmaFileUrl and countMismatch, which build-csv.mjs and refresh-csv.mjs use to check --url and a payload's count.
 // * v1.6 - 2026-12-08 - Add lineEndingOf so a rewrite keeps the file's record terminator (CRLF or LF); --help prints the usage notice.
 // * v1.5 - 2026-12-08 - extractFileKey returns the branch key for a /design/<fileKey>/branch/<branchKey>/ URL; parseCsv skips a leading UTF-8 BOM (kept in the header record's raw text) and reads a CRLF line break inside a quoted cell as LF; add sourcePathOf for the source file that records the root node; normalizeRows warns about a duplicate ID only when the two entries differ, so a by-ID fetch and a root scan can be passed together.
 // * v1.4 - 2026-12-02 - Generalized for use as a standalone skill: usage lines use <skill-dir> paths and generic file names.
@@ -250,6 +251,18 @@ export function extractFileKey(input) {
   return null;
 }
 
+/**
+ * True for a full figma.com file URL. A bare file key is not enough for a
+ * --url option, because the URL becomes the base of every deep link.
+ */
+export function isFigmaFileUrl(input) {
+  const url = String(input ?? '');
+  return (
+    /^https?:\/\/(?:[\w-]+\.)*figma\.com\/\S+$/i.test(url) &&
+    extractFileKey(url) !== null
+  );
+}
+
 /** Strip the query string and fragment from a URL, keeping any branch path. */
 export function urlPrefixOf(url) {
   return String(url ?? '')
@@ -285,7 +298,9 @@ export function nodeIdFromUrl(url) {
  * [{ line, raw, key, english, rawStatus, status, id, url }].
  * errors/warnings are [{ line, message }]. Structural problems (bad header,
  * wrong column count, invalid or duplicate Figma IDs, malformed quoting) are
- * errors; unknown statuses and URL/ID disagreements are warnings.
+ * errors; unknown statuses are warnings. A URL that names another layer than
+ * the row's Figma ID is an error for a TODO row, because a push would write
+ * the copy to the wrong layer, and a warning for any other row.
  */
 export function parseSyncCsv(content) {
   const errors = [];
@@ -370,14 +385,34 @@ export function parseSyncCsv(content) {
         message: 'Figma URL has no node-id parameter',
       });
     } else if (instanceRootOf(urlId) !== instanceRootOf(row.id)) {
-      warnings.push({
-        line: rec.line,
-        message: `Figma URL points at ${urlId}, not at this row's Figma ID ${row.id}`,
-      });
+      const message = `Figma URL points at ${urlId}, not at this row's Figma ID ${row.id}`;
+      if (row.status === 'todo') {
+        errors.push({
+          line: rec.line,
+          message: `${message} - a push would write this TODO row to the wrong layer, so restore the right ID or URL`,
+        });
+      } else {
+        warnings.push({ line: rec.line, message });
+      }
     }
     rows.push(row);
   }
   return { header, rows, errors, warnings };
+}
+
+/**
+ * Compare a payload's own row count ("count" from the pull script, "n" from
+ * the by-ID fetch) with the rows it holds. Returns { stated, actual } when
+ * they differ, which means rows were lost after use_figma returned them, or
+ * null. A bare array, such as joined chunks, states no count.
+ */
+export function countMismatch(payload) {
+  if (Array.isArray(payload) || !Array.isArray(payload?.rows)) return null;
+  const stated = payload.count ?? payload.n;
+  const actual = payload.rows.length;
+  return typeof stated === 'number' && stated !== actual
+    ? { stated, actual }
+    : null;
 }
 
 /**

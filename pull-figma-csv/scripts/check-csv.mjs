@@ -11,6 +11,7 @@
 // * Findings on stdout: ❌ errors and ⚠️ warnings with 1-based line numbers, then a ✅ summary with the row count and status breakdown.
 // * Exit codes: 0 valid (warnings allowed), 1 validation errors found, 2 invalid arguments or unreadable file.
 // Version history:
+// * v1.3 - 2026-12-17 - A TODO row whose Figma URL names another layer than its Figma ID is an error; set process.exitCode instead of calling process.exit() after the findings, so a piped reader gets all of them.
 // * v1.2 - 2026-12-02 - Generalized for use as a standalone skill: usage lines use <skill-dir> paths and generic file names.
 // * v1.1 - 2026-07-06 - Document that the URL/ID agreement check compares instance roots.
 // * v1.0 - 2026-07-03 - Initial release.
@@ -31,7 +32,7 @@ Checks:
   - Status values are recognized (Pulled, TODO:, TODO:Push, Pushed) [warning]
   - each Figma URL's node-id matches the row's Figma ID, compared by
     instance root (the segment before the first ";", leading "I"
-    stripped) [warning]
+    stripped) [error for a TODO row, warning for any other row]
   - all rows share one URL prefix [warning]
 
 Options:
@@ -96,10 +97,11 @@ if (csv.errors.length > 0) {
   console.log(
     `❌ ${positionals[0]}: ${csv.errors.length} error(s), ${csv.warnings.length} warning(s).`,
   );
-  process.exit(1);
+  process.exitCode = 1;
+} else {
+  console.log(
+    `✅ ${positionals[0]}: ${csv.rows.length} row(s) - ${counts.pulled} Pulled, ${counts.todo} TODO, ${counts.pushed} Pushed${
+      counts.unknown ? `, ${counts.unknown} unknown` : ''
+    }${csv.warnings.length ? ` - ⚠️ ${csv.warnings.length} warning(s)` : ''}.`,
+  );
 }
-console.log(
-  `✅ ${positionals[0]}: ${csv.rows.length} row(s) - ${counts.pulled} Pulled, ${counts.todo} TODO, ${counts.pushed} Pushed${
-    counts.unknown ? `, ${counts.unknown} unknown` : ''
-  }${csv.warnings.length ? ` - ⚠️ ${csv.warnings.length} warning(s)` : ''}.`,
-);
