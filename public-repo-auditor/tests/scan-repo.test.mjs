@@ -12,6 +12,10 @@
 // Output:
 // * node:test results; each test creates and removes its own temporary git repository.
 // Version history:
+// * v1.3 - 2026-12-17 - Add cases for redaction in both output formats, private key blocks, the new token formats and
+//                       assignment forms, weak matches, deleted and unreadable files, the Git
+//                       history line, credential file names, wrapped terms, repeated config keys,
+//                       the size limit, and long lines.
 // * v1.2 - 2026-12-08 - Add cases for code-identifier term forms, build and dependency folders,
 //                       lockfiles, a tracked or unignored config file, the not-scanned count in
 //                       the last line, and fixed-format tokens without a digit, and isolate git
@@ -23,7 +27,9 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -729,4 +735,553 @@ test('a config path that cannot be read exits 2 without a stack trace', () => {
   assert.equal(result.status, 2);
   assert.match(result.stderr, /❌ could not read the config file/);
   assert.doesNotMatch(result.stderr, /\n\s+at /);
+});
+
+// ---------- v1.3: redaction, new detectors, skipped files, file names, and long lines ----------
+
+// A fake value of the given length from mixed letters and digits, with no real token in the source.
+const fakeBody = (length) =>
+  'Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv'.repeat(8).slice(0, length);
+const join2 = (...parts) => parts.join('');
+const fakeDatabaseUrl = (password) =>
+  join2('postgres://admin:', password, '@db.example.com/app');
+
+// Scan one line per entry, and return the Secret rows by line with both outputs.
+function scanLines(lines, name = 'sample.txt') {
+  const root = makeRepo({ [name]: `${lines.join('\n')}\n` });
+  const json = run(root, '--no-config', '--json');
+  const markdown = run(root, '--no-config');
+  const report = JSON.parse(json.stdout);
+  const secrets = new Map();
+  for (const row of rowsFor(report, name)) {
+    if (row.category === 'Secret') secrets.set(row.line, row);
+  }
+  return { report, secrets, json: json.stdout, markdown: markdown.stdout };
+}
+
+// No run of 8 characters from the secret may appear in either output.
+function assertNoLeak(output, secret, label) {
+  for (let i = 0; i + 8 <= secret.length; i += 1) {
+    const piece = secret.slice(i, i + 8);
+    assert.ok(!output.includes(piece), `${label}: part of the secret leaked`);
+  }
+}
+
+test('no snippet holds a raw secret, in JSON or in Markdown', () => {
+  const password = join2('Zq7', 'Wm4', 'Rt9', 'Yx2', 'Lp5');
+  const tail = join2('Hd8', 'Fk3', 'Vb6', 'Nc1', 'Gs0');
+  const material = join2('MIIEv', 'QIBADAN', 'Bgkqhki', 'G9w0BAQ', 'EFAASC');
+  const pkcs8 = ['-----BEGIN ', 'PRIVATE KEY-----'].join('');
+  const pkcs8End = ['-----END ', 'PRIVATE KEY-----'].join('');
+  const accessKey = join2('AK', 'IA', 'QW3RTY7UIOP2ASDF');
+  const shapes = {
+    'password in a URL with a dotted host': [
+      `DATABASE_URL=postgres://admin:${password}@db.corp.example.com:5432/app`,
+      [password],
+    ],
+    'password in a URL with a short host': [
+      `url: postgres://admin:${password}@dbhost:5432/app`,
+      [password],
+    ],
+    'password in a URL that holds an at sign': [
+      `redis://:${password}@${tail}@cache.corp.example.com`,
+      [password, tail],
+    ],
+    'key material on the header line': [
+      `  "private_key": "${pkcs8}\\n${material}\\n${pkcs8End}\\n",`,
+      [material],
+    ],
+    'an id:secret pair': [
+      `AWS_TOKEN=${accessKey}:${password}${tail}`,
+      [accessKey, password, tail],
+    ],
+    'an id and a secret in separate values': [
+      `keys: ["${accessKey}", "${password}${tail}"]`,
+      [accessKey, password, tail],
+    ],
+    'an unquoted value that holds a number sign': [
+      `DB_PASSWORD=${password}#${tail}`,
+      [password, tail],
+    ],
+    'an unquoted value that holds a comma and a semicolon': [
+      `DB_PASSWORD=${password},${tail};${password}`,
+      [password, tail],
+    ],
+    'a value too weak to report, next to a reported one': [
+      `const token = "${fakeGithubToken()}"; const passwordHint = "example ${tail}";`,
+      [fakeGithubToken().slice(4), tail],
+    ],
+    'a long value and a second part after a mark': [
+      `DB_PASSWORD=${password}${tail}!${tail}`,
+      [password, tail],
+    ],
+    'a quote that never closes': [
+      `password = "${password} ${tail}`,
+      [password, tail],
+    ],
+  };
+  for (const [label, [line, secrets]] of Object.entries(shapes)) {
+    const result = scanLines([line]);
+    assert.ok(result.secrets.size, `${label}: not reported`);
+    for (const secret of secrets) {
+      assertNoLeak(result.json, secret, `${label} (JSON)`);
+      assertNoLeak(result.markdown, secret, `${label} (Markdown)`);
+    }
+  }
+});
+
+test('the lines of a private key block are hidden in the rows of other detectors', () => {
+  const material = fakeBody(44);
+  const root = makeRepo({
+    '.gitignore': '.env.repo-audit\n',
+    'key.txt': [
+      fakeKeyHeader(),
+      `${material} Atlas ${material}`,
+      `${material} Atlas`,
+      ['-----END RSA ', 'PRIVATE KEY-----'].join(''),
+      'Atlas is named after the block.',
+    ].join('\n'),
+  });
+  writeFileSync(join(root, '.env.repo-audit'), CONFIG);
+  const { report } = scanJson(root);
+  const rows = rowsFor(report, 'key.txt').filter((r) => r.term === 'Atlas');
+  assert.deepEqual(
+    rows.map((r) => r.line),
+    [2, 3, 5],
+  );
+  assertNoLeak(JSON.stringify(report), material, 'key block line');
+  assert.equal(rows[0].snippet, '****');
+  assert.equal(rows[1].snippet, '****');
+  assert.match(rows[2].snippet, /Atlas is named after the block/);
+});
+
+test('secrets after a private key header with no END line are still reported', () => {
+  const values = [fakeBody(15), join2('Zq7', fakeBody(20)), fakeBody(16)];
+  const token = fakeGithubToken();
+  const files = {
+    'mention.yaml': [
+      `marker: "${fakeKeyHeader()}"`,
+      `db_password: ${values[0]}`,
+      `api_token: ${values[1]}`,
+      `smtp_pass: ${values[2]}`,
+    ],
+    'cut.json': [
+      `  "private_key": "${fakeKeyHeader()}\\n${fakeBody(64)}",`,
+      `  "client_secret": "${values[1]}",`,
+      `  "db_password": "${values[2]}"`,
+    ],
+    // A line that does not leave the block is still checked, and it is hidden as a whole.
+    'list.txt': [fakeKeyHeader(), token, `(${fakeDatabaseUrl(values[0])})`],
+  };
+  for (const [name, lines] of Object.entries(files)) {
+    const { secrets, json, markdown } = scanLines(lines, name);
+    assert.deepEqual(
+      [...secrets.keys()].sort((a, b) => a - b),
+      lines.map((_, i) => i + 1),
+      name,
+    );
+    for (const value of [...values, token.slice(4), fakeBody(64)]) {
+      assertNoLeak(json, value, `${name} (JSON)`);
+      assertNoLeak(markdown, value, `${name} (Markdown)`);
+    }
+  }
+  const { secrets } = scanLines(files['mention.yaml'], 'mention.yaml');
+  assert.match(secrets.get(2).snippet, /^db_password: \S{4}\.\.\.\S{2}$/);
+});
+
+test('a whole private key gives one row and shows none of its material', () => {
+  const pem = (type, format, encrypted) =>
+    generateKeyPairSync(type, {
+      ...(type === 'rsa' ? { modulusLength: 2048 } : { namedCurve: 'P-521' }),
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: {
+        type: format,
+        format: 'pem',
+        ...(encrypted ? { cipher: 'aes-256-cbc', passphrase: 'x' } : {}),
+      },
+    }).privateKey.trim();
+  const line = (i) => createHash('sha512').update(`${i}`).digest('base64');
+  const pgp = [
+    ['-----BEGIN PGP ', 'PRIVATE KEY BLOCK-----'].join(''),
+    'Version: GnuPG v2.4.5',
+    'Comment: made for a test fixture',
+    '',
+    ...Array.from({ length: 20 }, (_, i) => line(i).slice(0, 64)),
+    `${line(20).slice(0, 30)}==`,
+    `=${line(21).slice(0, 4)}`,
+    ['-----END PGP ', 'PRIVATE KEY BLOCK-----'].join(''),
+  ].join('\n');
+  const keys = {
+    'PKCS 1': pem('rsa', 'pkcs1', false),
+    'encrypted PKCS 1': pem('rsa', 'pkcs1', true),
+    'encrypted PKCS 8': pem('rsa', 'pkcs8', true),
+    'SEC 1': pem('ec', 'sec1', false),
+    PGP: pgp,
+  };
+  assert.match(keys['encrypted PKCS 1'], /\nProc-Type: .*\nDEK-Info: /);
+  for (const [label, key] of Object.entries(keys)) {
+    // The line after the key shows that the block has ended.
+    const { report, json, markdown } = scanLines([key, 'The key ends here.']);
+    assert.equal(report.findings.length, 1, label);
+    assert.equal(report.findings[0].line, 1, label);
+    for (const part of key.split('\n').slice(1, -1)) {
+      if (!/^[A-Za-z0-9+/=]{8,}$/.test(part)) continue;
+      assertNoLeak(json, part, `${label} (JSON)`);
+      assertNoLeak(markdown, part, `${label} (Markdown)`);
+    }
+  }
+});
+
+test('a snippet that starts or ends inside a long secret still redacts all of it', () => {
+  const secret = fakeBody(120);
+  const root = makeRepo({
+    '.gitignore': '.env.repo-audit\n',
+    'notes.txt': [
+      `token = "${secret}" belongs to Atlas`,
+      `Atlas uses token = "${secret}"`,
+    ].join('\n'),
+  });
+  writeFileSync(join(root, '.env.repo-audit'), CONFIG);
+  const { report } = scanJson(root);
+  const rows = rowsFor(report, 'notes.txt').filter((r) => r.term === 'Atlas');
+  assert.equal(rows.length, 2);
+  for (const row of rows) assertNoLeak(row.snippet, secret, 'term row');
+});
+
+test('an email inside a URL credential adds no row, and one beside it does', () => {
+  const password = fakePassword();
+  const { report, secrets } = scanLines([
+    `postgres://admin:${password}@db.corp-internal.co/app`,
+    `${at('owner', 'corp-internal.co')} uses token = "${fakeGithubToken()}"`,
+  ]);
+  assert.equal(secrets.size, 2);
+  const emails = report.findings.filter(
+    (f) => f.category === 'Personal contact',
+  );
+  assert.deepEqual(
+    emails.map((f) => f.line),
+    [2],
+  );
+});
+
+test('each supported token format is flagged high and redacted', () => {
+  const b = fakeBody;
+  const jwt = ['ey', 'JA'].join('');
+  // Each entry is the kind that the reason names, and a line part that holds a fake token.
+  const tokens = [
+    ['GitHub fine-grained token', join2('github', '_pat_', b(40))],
+    ['GitHub token', join2('gh', 'o_', b(36))],
+    ['GitLab token', join2('gl', 'pat-', b(20))],
+    ['Slack token', join2('xo', 'xb-', b(24))],
+    ['Slack token', join2('xa', 'pp-1-', b(24))],
+    ['Slack webhook URL', join2('hooks.', 'slack.com/services/', b(32))],
+    ['Google API key', join2('AI', 'za', b(35))],
+    ['npm access token', join2('np', 'm_', b(36))],
+    ['npm auth token', join2('//registry.npmjs.org/:_auth', 'Token=', b(30))],
+    ['SendGrid API key', join2('S', 'G.', b(22), '.', b(43))],
+    ['Hugging Face token', join2('h', 'f_', b(34))],
+    ['JSON Web Token', join2(jwt, b(20), '.', jwt, b(30), '.', b(40))],
+    ['API key with an sk- prefix', join2('s', 'k-', 'ant-', b(40))],
+    ['API key with an sk- prefix', join2('my-s', 'k-', b(40))],
+    ['authorization header value', join2('-H "Authorization: Bearer ', b(30))],
+    ['credential assignment', join2('Name=x;Account', 'Key=', b(40), '==')],
+  ];
+  const { secrets, json, markdown } = scanLines(
+    tokens.map(([, text]) => `see ${text}`),
+  );
+  tokens.forEach(([kind, text], i) => {
+    const row = secrets.get(i + 1);
+    assert.equal(row?.severity, 'high', `${kind} not reported`);
+    assert.ok(row.reason.includes(kind), `${kind}: ${row.reason}`);
+    assertNoLeak(json, text.slice(-16), `${kind} (JSON)`);
+    assertNoLeak(markdown, text.slice(-16), `${kind} (Markdown)`);
+  });
+});
+
+test('credential assignments are flagged wherever they appear in a line', () => {
+  const value = join2('S3cr', '3tHorse', '9Battery');
+  const lines = [
+    `DB_PASS=${value}`,
+    `MYSQL_PWD=${value}`,
+    `const dbPass = "${value}";`,
+    `ENV API_TOKEN ${'='} ${value}`,
+    `RUN curl x && export API_TOKEN=${value}`,
+    `docker run -e DB_PASSWORD=${value} img`,
+    `mysql --password=${value} db`,
+    `Server=x;User=sa;Password=${value};`,
+    `password=${value};`,
+    `password := "${value}"`,
+    `db: { user: root, password: ${value} }`,
+    `const password = \`${value}\``,
+    `"{\\"password\\": \\"${value}\\"}"`,
+    `<password>${value}</password>`,
+    `const password = process.env.DB_PASSWORD || "${value}";`,
+    `password = os.getenv("DB_PASSWORD", "${value}")`,
+    `password: \${DB_PASSWORD:-${value}}`,
+    `password: string = "${value}";`,
+  ];
+  const { secrets, json, markdown } = scanLines(lines);
+  lines.forEach((line, i) => {
+    const shape = line.replaceAll(value, '<value>');
+    assert.ok(secrets.has(i + 1), `not reported: ${shape}`);
+    assert.notEqual(secrets.get(i + 1).severity, 'low', shape);
+  });
+  assertNoLeak(json, value, 'JSON');
+  assertNoLeak(markdown, value, 'Markdown');
+});
+
+test('a weak match is reported at a lower severity instead of dropped', () => {
+  const words = ['correct', 'horse', 'battery'];
+  const lines = {
+    medium: [
+      `DB_PASSWORD=${words.join('')}`,
+      `password = "${words.join('')}"`,
+      `password: "${join2('$', 'ecretPassw', '0rd1')}"`,
+      `password: "${join2('ab1', 'cd2')}"`,
+    ],
+    low: [
+      `password = "${words.join(' ')} 9"`,
+      `password: "${join2('Sample', '9Horse', '7x')}"`,
+      `password: "${join2('abc', '...', '9Horse', '7x')}"`,
+      `postgres://admin:${join2('ro', 'ot')}@localhost/app`,
+    ],
+  };
+  const all = [...lines.medium, ...lines.low];
+  const { secrets } = scanLines(all);
+  all.forEach((line, i) => {
+    const want = i < lines.medium.length ? 'medium' : 'low';
+    assert.equal(secrets.get(i + 1)?.severity, want, line);
+    assert.match(secrets.get(i + 1).reason, /^Weak match/);
+  });
+});
+
+test('code, references, and placeholders are not reported as secrets', () => {
+  const { secrets } = scanLines(
+    [
+      'const token = getToken(user2);',
+      'this.token = tokens[index2 + 1];',
+      'return { token: authToken2, password: input.value };',
+      'if (token == expected12345 || token === other12345) return;',
+      'const type = token.type1 => token.value2;',
+      'tokenType: "refresh_token"',
+      'password: "refresh_token"',
+      'grant_type=password&compass=north12345',
+      'PWD=/Users/someone/project1',
+      'password: ${{ secrets.DB_PASSWORD1 }}',
+      'password: {{ vault_password1 }}',
+      'password: $DB_PASSWORD1',
+      'password: "changeme123"',
+      'apiKey: "<your-api-key-1>"',
+      'curl -H "Authorization: Bearer $API_TOKEN1"',
+      'https://user:<password>@host.example.com',
+      'http://localhost:8080/path@1.2.3',
+      'git+ssh://git@github.com/owner/repo1.git',
+      'Set the password: it needs at least 12 characters.',
+    ],
+    'sample.ts',
+  );
+  assert.deepEqual([...secrets.values()], []);
+});
+
+test('a password in a URL is reported in a lockfile, and an integrity hash is not', () => {
+  const password = fakePassword();
+  const { report, json } = scanLines(
+    [
+      `resolved "https://ci:${password}@registry.corp-internal.co/a.tgz"`,
+      `integrity sha512-${fakeBody(86)}==`,
+      `token: ${fakeBody(30)}`,
+    ],
+    'yarn.lock',
+  );
+  assert.deepEqual(
+    report.findings.map((f) => [f.line, f.category]),
+    [[1, 'Secret']],
+  );
+  assertNoLeak(json, password, 'lockfile');
+});
+
+test('a tracked file that is deleted on disk is skipped, counted, and never called clean', () => {
+  const root = makeRepo({ 'README.md': 'Hello.\n', 'gone.txt': 'old\n' });
+  rmSync(join(root, 'gone.txt'));
+  const { status, report } = scanJson(root, '--no-config');
+  assert.equal(status, 0);
+  assert.equal(report.notScannedFiles, 1);
+  assert.equal(report.skipped.length, 1);
+  assert.equal(report.skipped[0].path, 'gone.txt');
+  assert.match(report.skipped[0].reason, /Deleted on disk but still tracked/);
+  const markdown = run(root, '--no-config').stdout;
+  assert.match(markdown.trimEnd().split('\n').at(-1), /⚠️ 1 file was not/);
+});
+
+test('the report says that Git history and committed versions were not scanned', () => {
+  const root = makeRepo({ 'README.md': 'Hello.\n' });
+  const before = scanJson(root, '--no-config').report;
+  assert.deepEqual(before.git, {
+    historyScanned: false,
+    commits: 0,
+    uncommittedFiles: 0,
+  });
+  assert.match(run(root, '--no-config').stdout, /no commits yet/);
+  const identity = ['-c', 'user.name=t', '-c', 'user.email=t@example.com'];
+  spawnSync('git', [...identity, 'commit', '-q', '-m', 'one'], {
+    cwd: root,
+    env: gitEnv,
+  });
+  writeFileSync(join(root, 'README.md'), 'Changed.\n');
+  const { status, report } = scanJson(root, '--no-config');
+  assert.equal(status, 0);
+  assert.deepEqual(report.git, {
+    historyScanned: false,
+    commits: 1,
+    uncommittedFiles: 1,
+  });
+  const markdown = run(root, '--no-config').stdout;
+  assert.match(markdown, /⚠️ Git history was not scanned: 1 commit can/);
+  assert.match(markdown, /⚠️ 1 tracked file has uncommitted changes/);
+});
+
+test('files that can hold credentials are flagged by name', () => {
+  const high = [
+    '.env',
+    '.envrc',
+    '.env-production',
+    '.env_prod',
+    'prod.env',
+    'env.production',
+    '.netrc',
+    '.pypirc',
+    '.pgpass',
+    '.htpasswd',
+    '.aws/credentials',
+    'id_ed25519_work',
+    'id_rsa.bak',
+    'server.pem',
+    'server.key',
+    'login.ppk',
+    'vault.kdbx',
+    'AuthKey.p8',
+    'prod.tfvars',
+    'terraform.tfstate',
+    'service-account.json',
+  ];
+  const low = ['.npmrc', '.env.example'];
+  const none = ['id_rsa.pub', 'environment.ts', 'src/credentials.ts', 'env.ts'];
+  const root = makeRepo(
+    Object.fromEntries([...high, ...low, ...none].map((p) => [p, 'x\n'])),
+  );
+  const { report } = scanJson(root, '--no-config');
+  const severity = (path) =>
+    rowsFor(report, path).find((f) => f.category === 'Sensitive file')
+      ?.severity;
+  for (const path of high) assert.equal(severity(path), 'high', path);
+  for (const path of low) assert.equal(severity(path), 'low', path);
+  for (const path of none) assert.equal(severity(path), undefined, path);
+});
+
+test('a configured term that wraps onto the next line is flagged once', () => {
+  const root = makeRepo({
+    '.gitignore': '.env.repo-audit\n',
+    'README.md': [
+      'This guide covers Codename',
+      'Hydra in full.',
+      '',
+      '> We built it for ACME',
+      '> Corp last year.',
+      '',
+      'Codename Hydra on one line.',
+      'It ends with ACME.',
+      '',
+      'Corp starts a new paragraph.',
+    ].join('\n'),
+  });
+  writeFileSync(join(root, '.env.repo-audit'), CONFIG);
+  const { report } = scanJson(root);
+  assert.deepEqual(
+    rowsFor(report, 'README.md')
+      .map((r) => [r.line, r.term])
+      .sort((a, b) => a[0] - b[0]),
+    [
+      [1, 'Codename Hydra'],
+      [4, 'ACME Corp'],
+      [7, 'Codename Hydra'],
+    ],
+  );
+});
+
+test('a term in both the safe list and a flag list is flagged', () => {
+  const root = makeRepo({
+    '.gitignore': '.env.repo-audit\n',
+    'README.md': 'Atlas and Borealis.\n',
+  });
+  writeFileSync(
+    join(root, '.env.repo-audit'),
+    'KNOWN_SENSITIVE_TERMS=Atlas\nEXTRA_FLAG_TERMS=Borealis\nKNOWN_SAFE_TERMS="Atlas, Borealis"\n',
+  );
+  const { report } = scanJson(root);
+  assert.deepEqual(
+    rowsFor(report, 'README.md').map((r) => r.term),
+    ['Atlas', 'Borealis'],
+  );
+});
+
+test('a config list that is set twice is joined, and the note names no value', () => {
+  const root = makeRepo({
+    '.gitignore': '.env.repo-audit\n',
+    'README.md': 'Atlas and Borealis.\n',
+  });
+  writeFileSync(
+    join(root, '.env.repo-audit'),
+    'KNOWN_SENSITIVE_TERMS=Atlas\nKNOWN_SENSITIVE_TERMS=Borealis\n',
+  );
+  const { report } = scanJson(root);
+  assert.equal(rowsFor(report, 'README.md').length, 2);
+  assert.equal(report.notes.length, 1);
+  assert.match(report.notes[0], /KNOWN_SENSITIVE_TERMS is set again on line 2/);
+  assert.doesNotMatch(report.notes[0], /Atlas|Borealis/);
+});
+
+test(
+  'a file that cannot be read is skipped and counted instead of stopping the scan',
+  { skip: process.getuid?.() === 0 || process.platform === 'win32' },
+  () => {
+    const root = makeRepo({ 'README.md': 'Hello.\n', 'locked.txt': 'x\n' });
+    chmodSync(join(root, 'locked.txt'), 0o000);
+    const { status, report } = scanJson(root, '--no-config');
+    assert.equal(status, 0);
+    assert.equal(report.notScannedFiles, 1);
+    assert.equal(report.skipped[0].path, 'locked.txt');
+    assert.match(report.skipped[0].reason, /Could not be read \(EACCES\)/);
+  },
+);
+
+test('a file over 5 MB is skipped and counted', () => {
+  const root = makeRepo({
+    'README.md': 'Hello.\n',
+    'big.txt': 'a line of text\n'.repeat(360000),
+  });
+  const { report } = scanJson(root, '--no-config');
+  assert.equal(report.scanned, 1);
+  assert.equal(report.notScannedFiles, 1);
+  assert.match(report.skipped[0].reason, /Larger than 5 MB/);
+});
+
+test('a long line without spaces is scanned in linear time', () => {
+  const size = 200000;
+  const fill = (text) => text.repeat(Math.ceil(size / text.length));
+  // Each line took from 8 to 49 seconds with a pattern that rescans the rest of the line. The limit
+  // is far above the normal time, which is under a second for the whole scan.
+  const root = makeRepo({
+    'hex.txt': `${fill('0123456789abcdef')}\n`,
+    'base64url.txt': `${fill('Ab1-Cd2_Ef3')}\n`,
+    'assignments.txt': `${fill('token=')}\n`,
+  });
+  const started = Date.now();
+  const result = spawnSync(process.execPath, [SCANNER, '--no-config'], {
+    cwd: root,
+    encoding: 'utf8',
+    env: gitEnv,
+    timeout: 60000,
+  });
+  assert.equal(result.signal, null, 'the scan timed out');
+  assert.ok(Date.now() - started < 30000, 'the scan took over 30 seconds');
 });

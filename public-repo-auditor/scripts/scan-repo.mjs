@@ -8,7 +8,10 @@
 // * Build and dependency folders, such as dist/ and node_modules/, are scanned like any other
 //   folder; only EXTRA_SKIP_PATHS, binary or opaque files, symbolic links, OS noise files, and
 //   files over 5 MB are skipped. Lockfiles get the term, email, and IP checks, not the secret
-//   checks, because their integrity hashes look like secrets.
+//   checks, because their integrity hashes look like secrets. The one exception is a password or a
+//   token in a URL, which is reported there too.
+// * A file that git tracks but that is gone from the disk, or that cannot be read, is listed under
+//   Skipped and counted as not scanned. Git history is never scanned, and the report says so.
 // * ASCII terms match only where both ends fall on a word boundary: the start or end of the text,
 //   a character other than an ASCII letter or digit, a change between a letter and a digit, or a
 //   change from a lowercase to an uppercase letter. So `Atlas` matches `ATLAS_API_URL`,
@@ -18,6 +21,7 @@
 // * Reads the audit config file (default `.env.repo-audit` at the repository root) itself, so the
 //   agent never has to open it, and never prints the term lists it holds.
 // * Built-in detectors are heuristics that surface candidates for the agent and the owner to confirm.
+//   A weak match, such as a password with no digit, is reported at `medium` or `low` severity.
 // * Read-only, except `--init`, which writes a starter config file (creating a missing parent
 //   folder) and refuses to overwrite one.
 //
@@ -31,13 +35,25 @@
 // * Markdown by default: a scan summary, the Phase 4 decision table with an empty Decision column,
 //   instructions for editing it, notes, and the skipped paths.
 // * `--json`: the same data as one JSON object.
-// * Snippets redact secret values to the first four and last two characters.
+// * Snippets redact secret values to the first four and last two characters, and key material and
+//   short values as a whole. A value that is too weak to report is redacted as well.
+//   A line after a private key header is hidden as a whole until the END line, an assignment, or
+//   prose, and a secret found in it is still reported.
+// * Two lines above the last one say that Git history was not scanned, and how many tracked files
+//   have uncommitted changes. `--json` carries both under `git`.
 // * The last line says how many listed files were not scanned, so a run with no findings is never
 //   read as a clean bill while the Skipped list still holds files.
 // * Exit codes: 0 = no findings in the scanned files, 1 = findings to review, 2 = usage or
 //   configuration error.
 //
 // Version history:
+// * v1.3 - 2026-12-17 - Redact the whole value for credentials in URLs, key material after a private
+//                       key header, `id:secret` pairs, and values that hold `#`. Detect more token
+//                       formats, `pass` and `pwd` names, and assignments in the middle of a line, and
+//                       report weak matches at a lower severity. Flag more credential file names.
+//                       Match a configured term that wraps onto the next line. List tracked files
+//                       that are deleted or unreadable under Skipped, say that Git history was not
+//                       scanned, and join a config list that is set twice. Keep long lines fast.
 // * v1.2 - 2026-12-08 - Match configured terms in code-identifier forms (camelCase, PascalCase, a
 //                       letter-digit change, and words joined by `_`, `-`, or nothing). Scan
 //                       tracked and unignored files under build and dependency folders, and scan
@@ -89,6 +105,7 @@ const CONFIG_KEYS = [
 ];
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const SNIFF_BYTES = 8192;
+const MAX_VALUE_LENGTH = 512;
 const GROUP_THRESHOLD = 50;
 const SEVERITY_RANK = { high: 0, medium: 1, low: 2 };
 
@@ -220,24 +237,30 @@ const HISTORY_FILES = new Set([
   '.lesshst',
 ]);
 
+// A file that only shows the shape of a sensitive file, such as .env.example.
+const TEMPLATE_NAME_RE =
+  /(?:^|[._-])(?:example|sample|template|dist|defaults)(?:\.env|\.json|\.tfvars)?$/;
+// Files that exist to hold credentials.
+const CREDENTIAL_FILE_RE =
+  /^(?:\.netrc|_netrc|\.git-credentials|\.pypirc|\.pgpass|\.htpasswd|credentials(?:\.json)?|(?:.+[._-])?service[._-]?account(?:[._-].+)?\.json|kubeconfig)$/;
+const INFRA_STATE_FILE_RE = /\.(?:tfstate(?:\.backup)?|tfvars(?:\.json)?)$/;
+
 const NOTES_SEGMENTS = new Set(['notes', 'scratch', 'tmp', 'temp', 'drafts']);
 
 // Values that look like documentation placeholders rather than real secrets.
 const PLACEHOLDER_RE =
   /(example|placeholder|changeme|change[_-]me|dummy|redacted|sample|your[_-]|<|>|xxxx|\*{3}|\.\.\.)/i;
+// Values that point at a secret held elsewhere, such as ${VAR}, $VAR, or process.env.VAR.
 const REFERENCE_RE =
-  /^(\$|\{|%|\[|process\.env|os\.environ|import\.meta|env\.|secrets\.|vars\.)/i;
+  /^(?:\$\{|\$\(|\$\$?[A-Za-z_]\w*$|\{|%[A-Za-z_]\w*%|%\(|%s$|\[|process\.env|os\.environ|import\.meta|env\.|secrets\.|vars\.)/i;
 
-// Secret detectors, most specific first. `group` names the capture that holds the secret value.
-// A `fixedFormat` detector matches a token shape distinctive enough on its own, so it skips the
+// Secret detectors for a token with a distinctive shape, most specific first. `group` names the
+// capture that holds the secret value.
+// A `fixedFormat` detector matches a shape distinctive enough on its own, so it skips the
 // letter-and-digit heuristic in looksLikeSecret and drops only a value with a placeholder marker,
 // such as AWS's documented `...EXAMPLE` key.
+// Each pattern starts at the start of a run of token characters, so a long line stays cheap.
 const SECRET_DETECTORS = [
-  {
-    kind: 'private key block',
-    re: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/g,
-    noValue: true,
-  },
   {
     kind: 'AWS access key ID',
     re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/dg,
@@ -254,11 +277,50 @@ const SECRET_DETECTORS = [
     fixedFormat: true,
   },
   {
-    kind: 'Slack token',
-    re: /\bxox[abposr]-[A-Za-z0-9-]{10,}/dg,
+    kind: 'GitLab token',
+    re: /\bgl(?:pat|oas|dt|rt|cbt|ptt|ft|imt|agent|soat)-[A-Za-z0-9_-]{20,}/dg,
     fixedFormat: true,
   },
-  { kind: 'API key with an sk- prefix', re: /\bsk-[A-Za-z0-9_-]{20,}/dg },
+  {
+    kind: 'Slack token',
+    re: /\b(?:xox[a-z]|xapp)-[A-Za-z0-9-]{10,}/dg,
+    fixedFormat: true,
+  },
+  {
+    kind: 'Slack webhook URL',
+    re: /\bhooks\.slack\.com\/(?:services|workflows|triggers)\/([A-Za-z0-9_/-]{20,})/dg,
+    group: 1,
+    fixedFormat: true,
+  },
+  {
+    kind: 'Google API key',
+    re: /\bAIza[A-Za-z0-9_-]{35}/dg,
+    fixedFormat: true,
+  },
+  {
+    kind: 'npm access token',
+    re: /\bnpm_[A-Za-z0-9]{36,}/dg,
+    fixedFormat: true,
+  },
+  {
+    kind: 'SendGrid API key',
+    re: /(?<![\w.-])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/dg,
+    fixedFormat: true,
+  },
+  {
+    kind: 'Hugging Face token',
+    re: /\bhf_[A-Za-z0-9]{30,}/dg,
+    fixedFormat: true,
+  },
+  {
+    kind: 'JSON Web Token',
+    re: /(?<![\w-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/dg,
+    fixedFormat: true,
+  },
+  {
+    kind: 'API key with an sk- prefix',
+    re: /\bsk-[A-Za-z0-9_-]{20,}/dg,
+  },
   {
     kind: 'Stripe-style secret key',
     re: /\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}/dg,
@@ -266,22 +328,50 @@ const SECRET_DETECTORS = [
   },
   { kind: 'npm auth token', re: /:_authToken=([^\s'"]{8,})/dg, group: 1 },
   {
-    kind: 'credential assignment',
-    re: /([\w.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)[\w.-]*)["']?\s*[:=]\s*(["'])([^"'\s]{8,})\2/dgi,
-    group: 3,
-  },
-  // Unquoted `key=value` or `key: value` at the start of a line, in any case, such as a .env
-  // line or a YAML key. The value must end the token, so code such as `token: getToken(),`
-  // does not match, and `==` or `=>` is not read as an assignment.
-  {
-    kind: 'credential assignment',
-    re: /^\s*(?:export\s+|-\s+)?([\w.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)[\w.-]*)\s*[:=](?![=>])\s*([^\s'"#,;()]{8,})(?=[\s#]|$)/dgi,
-    group: 2,
+    kind: 'authorization header value',
+    re: /\b(?:Bearer|Basic)\s{1,5}([A-Za-z0-9._~+/=-]{16,})/dgi,
+    group: 1,
   },
 ];
 
+const KEY_BLOCK_RE =
+  /-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----/g;
+const KEY_BLOCK_END_RE = /-----END (?:[A-Z0-9]+ ){0,4}PRIVATE KEY/;
+
+// `scheme://user:<password>@host`, or a long token alone before the `@`. The password runs to the
+// last `@` before whitespace or a quote, because people often leave an `@` or a `/` unescaped.
+const URL_PASSWORD_RE = /:\/\/[^\s:/@"'`<>]{0,128}:([^\s"'`<>]{1,512})@/dg;
+const URL_TOKEN_RE = /:\/\/([A-Za-z0-9_-]{20,255})@/dg;
+
+// Names that hold a credential. The first pattern matches anywhere in a name. The second matches
+// one word of a name, so `DB_PASS` and `dbPass` count, but `compass` and `bypass` do not.
+const CREDENTIAL_NAME_RE =
+  /password|passwd|passphrase|secret|token|credential|(?:api|access|private|account|auth|encryption|signing)[_-]?key/i;
+const PASS_WORD_RE = /^(?:db|pg|sql|user|root|admin|smtp|ftp)?(?:pass|pwd)$/i;
+const PASSWORD_NAME_RE = /password|passwd|passphrase|pass$|pwd$/i;
+// A name whose last word is the credential, such as `apiToken`, and not `tokenType`.
+const CREDENTIAL_LAST_RE =
+  /(?:password|passwd|passphrase|pass|pwd|secret|token|credentials?|key)\d*$/i;
+// A value made only of credential words, such as `refresh_token`, names a secret and is not one.
+const CREDENTIAL_WORDS_RE =
+  /^(?:(?:my|the|user|db|new|old|access|refresh|auth|bearer|api|client|private|public|password|passwd|pass|secret|token|key|credentials?)[\s_-]*)+$/i;
+
+// A name and the operator after it. The value is read separately by readValue.
+// `==`, `=>`, `=~`, and `::` are not assignments, and `password: string = "..."` is one.
+// The name starts a run of name characters and is capped, so a long line stays cheap.
+const ASSIGNMENT_RE =
+  /(?<![\w.-])([\w.-]{1,120})\\*["'`]?\]?(\s{0,20})(?::\s{0,5}[A-Za-z]{1,30}\??\s{0,5}=(?![=>~])|:=|:(?!:)|=(?![=>~]))(\s{0,20})/dg;
+// Literal fallbacks: `env.X || "..."`, `getenv("X", "...")`, and `${X:-...}`.
+const OR_FALLBACK_RE = /(?:\|\||\?\?)\s{0,5}(?=["'`])/g;
+const GETENV_FALLBACK_RE =
+  /\b(?:getenv|environ\.get|fetch|env)\(\s{0,5}["']([\w.-]{1,120})["']\s{0,5},\s{0,5}(?=["'])/gi;
+const SHELL_FALLBACK_RE = /\$\{(\w{1,120}):?[-=]([^}\s"']{1,512})\}/dg;
+const XML_VALUE_RE =
+  /<([\w.:-]{1,80})(?:\s[^<>]{0,200})?>([^<>]{1,512})<\/\1\s*>/dg;
+
+// The local part starts a run of its characters and is capped, so a long line stays cheap.
 const EMAIL_RE =
-  /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
+  /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,}/g;
 const EMAIL_IGNORED_DOMAIN_RE =
   /(^|\.)(example\.(com|org|net)|example|test|invalid|localhost|users\.noreply\.github\.com)$/i;
 const EMAIL_FILE_TLD_RE =
@@ -308,9 +398,12 @@ function printUsage() {
       '  -h, --help         Show this help and exit.',
       '',
       'Every tracked file and every untracked file that git does not ignore is scanned,',
-      'including build and dependency folders. Lockfiles get the term, email, and IP checks',
-      'only. EXTRA_SKIP_PATHS, binary files, symbolic links, OS noise files, and files over',
-      '5 MB are listed under Skipped, and the last line counts the files not scanned.',
+      'including build and dependency folders. Lockfiles get the term, email, IP, and URL',
+      'password checks only. EXTRA_SKIP_PATHS, binary files, symbolic links, OS noise files, and files over',
+      '5 MB are listed under Skipped, and so are tracked files that are deleted on disk or',
+      'cannot be read. The last line counts the files not scanned.',
+      '',
+      'Git history is not scanned: text removed in a later commit is still in a push.',
       '',
       'Exit codes:',
       '  0  no findings in the scanned files',
@@ -464,7 +557,16 @@ function parseConfig(text) {
       );
       return;
     }
-    values[key] = parseValue(rest);
+    const value = parseValue(rest);
+    if (Object.hasOwn(values, key)) {
+      const isList = key !== 'STATED_PURPOSE';
+      warnings.push(
+        `Config key ${key} is set again on line ${index + 1}; ${isList ? 'the lists were joined' : 'the last value is used'}.`,
+      );
+      values[key] = isList ? `${values[key]},${value}` : value;
+      return;
+    }
+    values[key] = value;
   });
 
   const replacements = new Map();
@@ -600,32 +702,300 @@ function redactValue(value) {
     : '****';
 }
 
+// Whether a name in an assignment holds a credential, such as `dbPassword`, `API_TOKEN`, or
+// `MYSQL_PWD`. The shell sets `PWD` and `OLDPWD` to a folder, so those two do not count.
+function isCredentialName(name) {
+  if (/^(?:OLD)?PWD$/.test(name)) return false;
+  if (CREDENTIAL_NAME_RE.test(name)) return true;
+  return name
+    .split(/[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])/)
+    .some((word) => PASS_WORD_RE.test(word));
+}
+
+// Code rather than a literal: an identifier or a property path, such as `authToken2` or
+// `config.token`, or a call or an index on one, such as `getToken(user2)`.
+const IDENTIFIER_PATH = String.raw`[A-Za-z_$]+\d{0,2}(?:\??\.[A-Za-z_$]+\d{0,2})*`;
+const IDENTIFIER_RE = new RegExp(`^${IDENTIFIER_PATH}$`);
+const CALL_RE = new RegExp(`^${IDENTIFIER_PATH}[([]`);
+
+// A value such as `$ecretPassw0rd1`, which starts like a shell variable and reads like a password.
+const isOddVariable = (value) =>
+  /^\$(?=\w*\d)\w+$/.test(value) &&
+  !/^\$[A-Z0-9_]+$/.test(value) &&
+  !IDENTIFIER_RE.test(value);
+
+// Whether a value still looks random once its placeholder and credential words are taken out, such
+// as a password that happens to contain `sample`. AWS marks its documented keys with `EXAMPLE`.
+function isMoreThanPlaceholder(value) {
+  if (value.includes('EXAMPLE')) return false;
+  const rest = value
+    .replace(new RegExp(PLACEHOLDER_RE.source, 'gi'), '')
+    .replace(/password|secret|token|credential|key/gi, '')
+    .replace(/[^A-Za-z0-9]/g, '');
+  return (
+    rest.length >= 8 &&
+    /[a-z]/.test(rest) &&
+    /[A-Z]/.test(rest) &&
+    /\d/.test(rest)
+  );
+}
+
+// An environment variable name, such as `DB_PASSWORD`.
+const isEnvName = (name) => /^[A-Z][A-Z0-9_]*$/.test(name);
+
+// Read the value that starts at `from`: the text up to the closing quote (or the end of the line
+// when none closes it), or the run up to the next whitespace. The opening quote may be escaped, as
+// in JSON inside a string, or follow a string prefix, as in Python's b"...".
+function readValue(line, from, runEndAt) {
+  const opener = /[A-Za-z@$]{0,2}(\\*)(["'`])/y;
+  opener.lastIndex = from;
+  const open = opener.exec(line);
+  if (!open) return { start: from, end: runEndAt(from), quoted: false };
+  const start = from + open[0].length;
+  const close = open[1] + open[2];
+  let end = line.indexOf(close, start);
+  // Without an escaped opener, an escaped quote is part of the value.
+  while (!open[1] && end > start && line[end - 1] === '\\')
+    end = line.indexOf(close, end + 1);
+  return { start, end: end === -1 ? line.length : end, quoted: true };
+}
+
+// Rate the value of a credential name:
+// * `high` - a literal with letters and digits, or a long one with mixed letter case.
+// * `medium` or `low` - a weak match, such as a password with no digit, reported for a closer look.
+// * `mask` - not reported, but redacted in every snippet, because it may still be a real value.
+// * null - a reference, a pure placeholder, or code.
+// `context.lineStart` means that the name opens the line, `context.tight` that `=` has no space
+// around it, as in a shell or .env line, and `context.cut` that code punctuation ended the value.
+function rateValue(name, value, context) {
+  if (!value) return null;
+  if (REFERENCE_RE.test(value) && !isOddVariable(value)) return null;
+  if (/^<.*>$|^\*+$/.test(value) || /^(.)\1+$/.test(value)) return null;
+  const namesCredential = CREDENTIAL_LAST_RE.test(name);
+  if (PLACEHOLDER_RE.test(value))
+    return namesCredential && isMoreThanPlaceholder(value) ? 'low' : 'mask';
+  const isPassword = PASSWORD_NAME_RE.test(name);
+  if (isOddVariable(value)) return namesCredential ? 'medium' : 'mask';
+  const strong = looksLikeSecret(value);
+  if (/\s/.test(value)) {
+    // A passphrase, rather than a piece of a sentence or of code between two strings.
+    return isPassword && strong && value.length <= 64 && /^\S.*\S$/.test(value)
+      ? 'low'
+      : 'mask';
+  }
+  if (!context.quoted) {
+    if (CALL_RE.test(value)) return null;
+    const isCode = IDENTIFIER_RE.test(value) && !isEnvName(name);
+    if (isCode && (!context.lineStart || context.cut)) return null;
+    // A regular expression or a path in code.
+    if (!context.lineStart && value.startsWith('/')) return 'mask';
+  }
+  if (strong && value.length >= 8) {
+    return context.quoted || context.lineStart || context.tight
+      ? 'high'
+      : 'medium';
+  }
+  if (!namesCredential || CREDENTIAL_WORDS_RE.test(value)) return 'mask';
+  if (strong) return isPassword && value.length >= 6 ? 'medium' : 'mask';
+  if (value.length < 8) return 'mask';
+  // No digit, or no letter. A password or a typed secret can look like this, and a token rarely.
+  const typed = isPassword || /secret$/i.test(name);
+  if (context.quoted || context.tight) {
+    if (typed) return 'medium';
+    return isEnvName(name) && /[A-Za-z]/.test(value) ? 'low' : 'mask';
+  }
+  return isPassword && context.lineStart && !context.cut ? 'low' : 'mask';
+}
+
+// The end of a token, extended to the next whitespace, quote, or angle bracket, so text joined to
+// the token, such as the second half of an `id:secret` pair, is redacted with it.
+function extendToken(line, span) {
+  const tail = /[^\s"'`<>]{0,512}/y;
+  tail.lastIndex = span.end;
+  const joined = tail.exec(line)[0].replace(/[.,;:!?)\]}|*\\]+$/, '');
+  return { start: span.start, end: span.end + joined.length };
+}
+
+const unionOf = (a, b) => ({
+  start: Math.min(a.start, b.start),
+  end: Math.max(a.end, b.end),
+  full: Boolean(a.full || b.full),
+});
+
+// Sort the spans, and join the ones that overlap, so no part of a value falls between two of them.
+function mergeSpans(list) {
+  const merged = [];
+  for (const span of [...list].sort((a, b) => a.start - b.start)) {
+    const last = merged.at(-1);
+    if (last && span.start < last.end)
+      merged[merged.length - 1] = unionOf(last, span);
+    else merged.push(span);
+  }
+  return merged;
+}
+
+// Find the secrets in one line. Returns `secrets`, one per row to report, and `masks`, every span
+// that a snippet of this line must redact, including values too weak to report.
 function findSecrets(line) {
-  const found = [];
-  for (const detector of SECRET_DETECTORS) {
-    for (const m of line.matchAll(detector.re)) {
-      const match = {
-        start: m.index,
-        end: m.index + m[0].length,
-        kind: detector.kind,
-      };
-      if (!detector.noValue) {
-        const [vs, ve] = detector.group
-          ? m.indices[detector.group]
-          : m.indices[0];
-        const value = line.slice(vs, ve);
-        const dropped = detector.fixedFormat
-          ? PLACEHOLDER_RE.test(value)
-          : !looksLikeSecret(value);
-        if (dropped) continue;
-        match.value = { start: vs, end: ve };
-      }
-      const key = match.value ?? match;
-      if (found.some((f) => overlaps(f.value ?? f, key))) continue;
-      found.push(match);
+  const secrets = [];
+  const masks = [];
+  // `match` is the span to show, `value` the secret in it, and `redact` the span to hide.
+  const add = (kind, severity, match, value, redact, inLockfiles = false) => {
+    if (!severity) return;
+    masks.push(redact);
+    if (severity === 'mask') return;
+    const other = secrets.find((s) => overlaps(s.redact, redact));
+    if (!other) {
+      secrets.push({ ...match, kind, severity, value, redact, inLockfiles });
+      return;
+    }
+    // Two detectors on one value give one row, named after the first and most specific one.
+    other.redact = unionOf(other.redact, redact);
+    other.value = unionOf(other.value, value);
+    other.inLockfiles ||= inLockfiles;
+    if (SEVERITY_RANK[severity] < SEVERITY_RANK[other.severity])
+      other.severity = severity;
+  };
+  const matchSpan = (m) => ({ start: m.index, end: m.index + m[0].length });
+  const groupSpan = (m, group) => ({
+    start: m.indices[group][0],
+    end: m.indices[group][1],
+  });
+
+  // The key material may follow the header on the same line, as in JSON, so hide the whole rest.
+  for (const m of line.matchAll(KEY_BLOCK_RE)) {
+    const header = matchSpan(m);
+    const rest = { start: header.end, end: line.length, full: true };
+    const value = line.slice(rest.start).trim() ? rest : header;
+    add('private key block', 'high', header, value, {
+      ...rest,
+      end: value === header ? rest.start : rest.end,
+    });
+  }
+  for (const { kind, re, group = 0, fixedFormat } of SECRET_DETECTORS) {
+    for (const m of line.matchAll(re)) {
+      const value = groupSpan(m, group);
+      const text = line.slice(value.start, value.end);
+      const real = fixedFormat
+        ? !PLACEHOLDER_RE.test(text)
+        : looksLikeSecret(text);
+      const redact = extendToken(line, value);
+      add(kind, real ? 'high' : 'mask', matchSpan(m), value, redact);
     }
   }
-  return found;
+  for (const m of line.matchAll(URL_PASSWORD_RE)) {
+    const value = groupSpan(m, 1);
+    const text = line.slice(value.start, value.end);
+    // `host:8080/path@1.2` holds a port, not a password.
+    if (/^\d{1,5}(?:\/|$)/.test(text)) continue;
+    let severity = rateValue('password', text, { quoted: true });
+    // A short or well-known password in a URL is often a documentation value, but still a literal.
+    if (severity === 'mask' && !PLACEHOLDER_RE.test(text)) severity = 'low';
+    add('password in a URL', severity, matchSpan(m), value, value, true);
+  }
+  for (const m of line.matchAll(URL_TOKEN_RE)) {
+    const value = groupSpan(m, 1);
+    const real = looksLikeSecret(line.slice(value.start, value.end));
+    add('token in a URL', real && 'medium', matchSpan(m), value, value, true);
+  }
+  findAssignments(line, (name, match, value, context) => {
+    const text = line.slice(value.start, value.end);
+    const severity = rateValue(name, text, context);
+    add('credential assignment', severity, match, value, context.redact);
+  });
+  // Next to a secret, hide every other long value with letters and digits, such as the secret
+  // access key that follows an access key ID.
+  if (secrets.length) {
+    for (const m of line.matchAll(/(?<![\w+/-])[\w+/-]{16,}={0,2}/g))
+      if (looksLikeSecret(m[0])) masks.push(matchSpan(m));
+  }
+  return { secrets, masks: mergeSpans(masks) };
+}
+
+// Call `visit(name, match, value, context)` for each value that a credential name holds: an
+// assignment anywhere in the line, a literal fallback, or the text of an XML element.
+function findAssignments(line, visit) {
+  // The end of the run of non-whitespace that holds `from`. One run can hold many assignments, so
+  // the last answer is kept, and a long line without spaces stays cheap.
+  let run = { start: 0, end: 0 };
+  const runEndAt = (from) => {
+    if (from < run.start || from >= run.end) {
+      const rest = /\S*/y;
+      rest.lastIndex = from;
+      run = { start: from, end: from + rest.exec(line)[0].length };
+    }
+    return run.end;
+  };
+  const literal = (name, nameStart, from) => {
+    const value = readValue(line, from, runEndAt);
+    if (!value.quoted) return;
+    visit(name, { start: nameStart, end: value.end }, value, {
+      quoted: true,
+      redact: value,
+    });
+  };
+  ASSIGNMENT_RE.lastIndex = 0;
+  for (let m = ASSIGNMENT_RE.exec(line); m; m = ASSIGNMENT_RE.exec(line)) {
+    const [nameStart, nameEnd] = m.indices[1];
+    // Continue right after the name, so an assignment inside the value is found too.
+    const from = ASSIGNMENT_RE.lastIndex;
+    ASSIGNMENT_RE.lastIndex = nameEnd;
+    const name = m[1];
+    if (!isCredentialName(name)) continue;
+    const found = readValue(line, from, runEndAt);
+    if (found.quoted) {
+      literal(name, nameStart, from);
+      continue;
+    }
+    // The start of a run is enough to rate it. The whole run is redacted.
+    const raw = line.slice(from, Math.min(found.end, from + MAX_VALUE_LENGTH));
+    const lineStart =
+      /^\s*(?:(?:export|set|ENV|ARG)\s+|-\s+)?\\*["'`]?$/i.test(
+        line.slice(Math.max(0, nameStart - 80), nameStart),
+      ) && nameStart <= 80;
+    const tight = m[2] === '' && m[3] === '' && line[from - 1] === '=';
+    // A password in a shell, .env, or YAML line can hold most punctuation. Anywhere else, code
+    // punctuation ends the value.
+    const isPassword = PASSWORD_NAME_RE.test(name) && !name.includes('.');
+    let ends = /[\s;&"'`<>,(){}[\]|?!]/;
+    if (tight && (isEnvName(name) || isPassword))
+      ends = lineStart ? /\s/ : /[;&"'`<]/;
+    else if (lineStart && isPassword) ends = /["'`<(){}[\]]/;
+    const text = raw.split(ends, 1)[0].replace(/[,;)\]}"'`\\]+$/, '');
+    const value = { start: from, end: from + text.length };
+    visit(name, { start: nameStart, end: value.end }, value, {
+      quoted: false,
+      lineStart,
+      tight,
+      cut: value.end < found.end,
+      redact: { start: from, end: text ? found.end : from },
+    });
+    // `const password = input.value || "..."`
+    const rest = line.slice(from, from + 300);
+    for (const or of rest.matchAll(OR_FALLBACK_RE))
+      literal(name, nameStart, from + or.index + or[0].length);
+  }
+  for (const m of line.matchAll(OR_FALLBACK_RE)) {
+    const before = /([\w.-]{1,120})["'\])]{0,3}\s{0,5}$/.exec(
+      line.slice(Math.max(0, m.index - 130), m.index),
+    );
+    if (before && isCredentialName(before[1]))
+      literal(before[1], m.index - before[0].length, m.index + m[0].length);
+  }
+  for (const m of line.matchAll(GETENV_FALLBACK_RE))
+    if (isCredentialName(m[1])) literal(m[1], m.index, m.index + m[0].length);
+  for (const [re, quoted] of [
+    [SHELL_FALLBACK_RE, true],
+    [XML_VALUE_RE, true],
+  ]) {
+    for (const m of line.matchAll(re)) {
+      if (!isCredentialName(m[1])) continue;
+      const [start, end] = m.indices[2];
+      const match = { start: m.index, end: m.index + m[0].length };
+      const value = { start, end };
+      visit(m[1], match, value, { quoted, redact: value });
+    }
+  }
 }
 
 function findEmails(line) {
@@ -646,30 +1016,25 @@ function findPrivateIps(line) {
   );
 }
 
-// Context around a match, widened so it never cuts a secret, with every secret value redacted.
-function makeSnippet(line, start, end, secrets) {
+// Context around a match, widened so it never cuts a redacted value, with every mask applied.
+// `masks` are sorted and do not overlap.
+function makeSnippet(line, start, end, masks) {
   const left = line
-    .slice(0, start)
-    .match(/(?:\S+\s+){0,6}\S*$/)[0]
-    .slice(-80);
-  const right = line
-    .slice(end)
-    .match(/^\S*(?:\s+\S+){0,6}/)[0]
-    .slice(0, 80);
+    .slice(Math.max(0, start - 80), start)
+    .match(/(?:\S+\s+){0,6}\S*$/)[0];
+  const right = line.slice(end, end + 80).match(/^\S*(?:\s+\S+){0,6}/)[0];
   let from = start - left.length;
   let to = end + right.length;
-  const redactions = secrets.filter((s) => s.value).map((s) => s.value);
-  for (const r of redactions) {
+  for (const r of masks) {
     if (r.start < from && r.end > from) from = r.start;
     if (r.start < to && r.end > to) to = r.end;
   }
   let text = '';
   let cursor = from;
-  for (const r of redactions
-    .filter((x) => x.start >= from && x.end <= to)
-    .sort((a, b) => a.start - b.start)) {
-    text +=
-      line.slice(cursor, r.start) + redactValue(line.slice(r.start, r.end));
+  for (const r of masks.filter((x) => x.start >= from && x.end <= to)) {
+    const value = line.slice(r.start, r.end);
+    text += line.slice(cursor, r.start);
+    if (value) text += r.full ? '****' : redactValue(value);
     cursor = r.end;
   }
   text += line.slice(cursor, to);
@@ -682,7 +1047,8 @@ function makeSnippet(line, start, end, secrets) {
 
 // Configured term hits in one piece of text: a line, or a file or folder name.
 // A term inside a safe term, or inside a longer flagged term already reported, adds no hit.
-function findTermHits(text, matchers) {
+// `accept` can narrow the hits, for example to those that cross a line break.
+function findTermHits(text, matchers, accept = () => true) {
   const safeSpans = matchers.safe.flatMap((m) => spans(text, m.re));
   const termLists = [
     [
@@ -699,7 +1065,8 @@ function findTermHits(text, matchers) {
       const span = spans(text, matcher.re).find(
         (s) =>
           !safeSpans.some((safe) => contains(safe, s)) &&
-          !hits.some((h) => contains(h.span, s)),
+          !hits.some((h) => contains(h.span, s)) &&
+          accept(s),
       );
       if (!span) continue;
       const replacement =
@@ -725,35 +1092,132 @@ function findTermHits(text, matchers) {
   return hits;
 }
 
-// `checkSecrets` is false for a lockfile, whose integrity hashes would read as secrets.
+// A run long enough to be a line of key material.
+const KEY_MATERIAL_RE = /[A-Za-z0-9+/=]{40,}/g;
+// A header line inside a key block, such as `Proc-Type: 4,ENCRYPTED`, `DEK-Info: ...`, or PGP's
+// `Version: ...`.
+const KEY_BLOCK_FIELD_RE = /^\W*[A-Z][A-Za-z-]*: /;
+// `name: value`, `name=value`, or `"name": "value"`. The `=` padding of base64 is not one.
+const ASSIGNMENT_LINE_RE =
+  /^\s*(?:[-*]\s+)?(?:(?:export|set|const|let|var)\s+)?["']?[A-Za-z_][\w.-]*["']?\s*(?::=|:\s|=(?!=|\s*$))\s*\S/;
+
+// Whether a line after a private key header shows that no key block follows, or that the key was cut
+// short: an assignment, or prose.
+function leavesKeyBlock(line) {
+  if (KEY_BLOCK_FIELD_RE.test(line)) return false;
+  if (ASSIGNMENT_LINE_RE.test(line)) return true;
+  return (
+    /[A-Za-z]{2,}\s+[A-Za-z]{2,}/.test(line) &&
+    line.search(KEY_MATERIAL_RE) === -1
+  );
+}
+
+// Find the secrets in each line. After a private key header, a line can hold key material, so it is
+// hidden as a whole in every snippet until the END line, or until a line leaves the block. Its
+// secrets are still reported, because a file can also only mention the header.
+function findLineSecrets(lines) {
+  let inKeyBlock = false;
+  return lines.map((line) => {
+    const { secrets, masks } = findSecrets(line);
+    const wasInKeyBlock = inKeyBlock;
+    const opens = line.search(KEY_BLOCK_RE) !== -1;
+    if (opens) {
+      inKeyBlock =
+        line.lastIndexOf('-----BEGIN ') > line.lastIndexOf('-----END ');
+    }
+    if (!wasInKeyBlock) return { secrets, masks };
+    if (!opens && !KEY_BLOCK_END_RE.test(line) && leavesKeyBlock(line)) {
+      inKeyBlock = false;
+      const material = [...line.matchAll(KEY_MATERIAL_RE)].map((m) => ({
+        start: m.index,
+        end: m.index + m[0].length,
+        full: true,
+      }));
+      return { secrets, masks: mergeSpans([...masks, ...material]) };
+    }
+    if (!opens && KEY_BLOCK_END_RE.test(line)) inKeyBlock = false;
+    return {
+      secrets,
+      masks: [{ start: 0, end: line.length, full: true }],
+    };
+  });
+}
+
+// Comment, quote, and list markers at the start of a line, which a term that wraps can skip.
+const LINE_MARKER_RE = /^[\s>#*/;|-]*/;
+
+// Configured terms with a space in them that start on one line and end on the next.
+function findWrappedTerms(lines, masks, matchers, add) {
+  const spaced = ({ term }) => /\s/.test(term);
+  const wrapMatchers = {
+    ...matchers,
+    sensitive: matchers.sensitive.filter(spaced),
+    flag: matchers.flag.filter(spaced),
+  };
+  const terms = [...wrapMatchers.sensitive, ...wrapMatchers.flag];
+  if (!terms.length) return;
+  // Enough of each line to hold the longest term.
+  const reach = Math.max(...terms.map(({ term }) => term.length)) + 80;
+  for (let i = 0; i + 1 < lines.length; i += 1) {
+    const first = lines[i].trimEnd();
+    const marker = LINE_MARKER_RE.exec(lines[i + 1])[0].length;
+    const second = lines[i + 1].slice(marker, marker + reach);
+    if (!first || !second) continue;
+    const offset = Math.max(0, first.length - reach);
+    const breakAt = first.length - offset;
+    const text = `${first.slice(offset)}\n${second}`;
+    const crosses = (s) => s.start < breakAt && s.end > breakAt + 1;
+    for (const hit of findTermHits(text, wrapMatchers, crosses)) {
+      const endInSecond = marker + hit.span.end - breakAt - 1;
+      const snippet = [
+        makeSnippet(lines[i], offset + hit.span.start, first.length, masks[i]),
+        makeSnippet(lines[i + 1], marker, endInSecond, masks[i + 1]),
+      ].join(' ');
+      add(i + 1, snippet, {
+        ...hit.fields,
+        reason: `${hit.fields.reason} It wraps onto the next line.`,
+      });
+    }
+  }
+}
+
+// `checkSecrets` is false for a lockfile, whose integrity hashes would read as secrets. A password
+// or a token in a URL is reported there too, and every snippet is redacted the same way.
 function scanText(text, matchers, { checkSecrets = true } = {}) {
   const results = [];
-  text.split(/\r?\n/).forEach((line, index) => {
+  const lines = text.split(/\r?\n/);
+  const found = findLineSecrets(lines);
+  lines.forEach((line, index) => {
     if (!line.trim()) return;
     const lineNo = index + 1;
-    const secrets = checkSecrets ? findSecrets(line) : [];
+    const { masks } = found[index];
+    const secrets = found[index].secrets.filter(
+      (s) => checkSecrets || s.inLockfiles,
+    );
     const safeSpans = matchers.safe.flatMap((m) => spans(line, m.re));
     const add = (span, fields) =>
       results.push({
         line: lineNo,
-        snippet: makeSnippet(line, span.start, span.end, secrets),
+        snippet: makeSnippet(line, span.start, span.end, masks),
         ...fields,
       });
 
     for (const s of secrets) {
       add(s, {
         category: 'Secret',
-        reason: `Possible ${s.kind}; confirm it, and rotate it if it is real.`,
-        severity: 'high',
+        reason:
+          s.severity === 'high'
+            ? `Possible ${s.kind}; confirm it, and rotate it if it is real.`
+            : `Weak match for a ${s.kind}; read the line, and rotate the value if it is real.`,
+        severity: s.severity,
         suggestedAction: 'remove',
         source: 'detector',
       });
     }
     for (const hit of findTermHits(line, matchers)) add(hit.span, hit.fields);
-    const secretSpans = secrets.map((s) => s.value ?? s);
     const quiet = (s) =>
       !safeSpans.some((safe) => overlaps(safe, s)) &&
-      !secretSpans.some((x) => overlaps(x, s));
+      !secrets.some((x) => overlaps(x.value, s));
     const seenEmails = new Set();
     for (const email of findEmails(line).filter(quiet)) {
       if (seenEmails.has(email.text.toLowerCase())) continue;
@@ -777,6 +1241,12 @@ function scanText(text, matchers, { checkSecrets = true } = {}) {
       });
     }
   });
+  findWrappedTerms(
+    lines,
+    found.map((f) => f.masks),
+    matchers,
+    (line, snippet, fields) => results.push({ line, snippet, ...fields }),
+  );
   return results;
 }
 
@@ -784,8 +1254,15 @@ function sensitiveFileFinding(relPath) {
   const name = basename(relPath);
   const lower = name.toLowerCase();
   const base = { line: '-', snippet: name, source: 'detector' };
-  if (/^\.env(\..+)?$/.test(lower)) {
-    if (/\.(example|sample|template|dist|defaults)$/.test(lower)) {
+  // `.env`, `.env.local`, `.env-production`, `.envrc`, `prod.env`, and `env.production`.
+  if (
+    /^\.env(?:rc|[._-].+)?$/.test(lower) ||
+    /^[\w-]+(?:\.[\w-]+)*\.env$/.test(lower) ||
+    /^env\.(?:prod|production|stag|staging|stage|dev|development|local|live|test)$/.test(
+      lower,
+    )
+  ) {
+    if (TEMPLATE_NAME_RE.test(lower)) {
       return {
         ...base,
         category: 'Sensitive file',
@@ -804,24 +1281,45 @@ function sensitiveFileFinding(relPath) {
     };
   }
   if (
-    /\.(pem|p12|pfx|key|jks|keystore)$/.test(lower) ||
-    /^id_(rsa|dsa|ecdsa|ed25519)$/.test(lower)
+    /\.(pem|p8|p12|pfx|key|jks|keystore|ppk|kdbx)$/.test(lower) ||
+    // A copy or a variant counts too, such as id_rsa.bak and id_ed25519_work, but not a public key.
+    /^id_(rsa|dsa|ecdsa|ed25519)(?:[._-].*)?(?<!\.pub)$/.test(lower)
   ) {
     return {
       ...base,
       category: 'Sensitive file',
-      reason: 'Key or certificate file; it may hold private key material.',
+      reason:
+        'Key, certificate, or password store file; it may hold private key material.',
       severity: 'high',
       suggestedAction: 'remove',
     };
   }
-  if (lower === '.netrc' || lower === '.git-credentials') {
+  if (CREDENTIAL_FILE_RE.test(lower) && !TEMPLATE_NAME_RE.test(lower)) {
     return {
       ...base,
       category: 'Sensitive file',
       reason: 'Credential store file.',
       severity: 'high',
       suggestedAction: 'remove',
+    };
+  }
+  if (INFRA_STATE_FILE_RE.test(lower) && !TEMPLATE_NAME_RE.test(lower)) {
+    return {
+      ...base,
+      category: 'Sensitive file',
+      reason:
+        'Terraform state or variables file; it often holds secrets in plain text.',
+      severity: 'high',
+      suggestedAction: 'remove',
+    };
+  }
+  if (lower === '.npmrc') {
+    return {
+      ...base,
+      category: 'Sensitive file',
+      reason: 'npm config file; confirm it holds no token or private registry.',
+      severity: 'low',
+      suggestedAction: 'keep',
     };
   }
   if (HISTORY_FILES.has(lower)) {
@@ -953,7 +1451,13 @@ function scanRepo(root, config, configRel) {
     try {
       stats = lstatSync(abs);
     } catch {
-      continue; // Deleted in the working tree.
+      // Git still tracks it, so the last commit or the next one can still publish it.
+      skippedFiles.push({
+        path: rel,
+        reason:
+          'Deleted on disk but still tracked by git; commit the deletion, or a push still publishes it',
+      });
+      continue;
     }
     const isUntracked = untracked.has(rel);
     // The config file is listed only when git tracks it or does not ignore it, so its term lists
@@ -1009,23 +1513,34 @@ function scanRepo(root, config, configRel) {
     const folder = notesFolder(rel);
     if (folder) notesGroups.set(folder, (notesGroups.get(folder) ?? 0) + 1);
 
-    if (isBinary(abs, rel)) {
+    let text;
+    try {
+      if (isBinary(abs, rel)) {
+        skippedFiles.push({
+          path: rel,
+          reason: 'Binary or opaque file (not opened)',
+        });
+        continue;
+      }
+      if (stats.size > MAX_FILE_BYTES) {
+        skippedFiles.push({
+          path: rel,
+          reason: 'Larger than 5 MB (not opened)',
+        });
+        continue;
+      }
+      text = readFileSync(abs, 'utf8');
+    } catch (error) {
       skippedFiles.push({
         path: rel,
-        reason: 'Binary or opaque file (not opened)',
+        reason: `Could not be read (${error.code ?? error.message})`,
       });
-      continue;
-    }
-    if (stats.size > MAX_FILE_BYTES) {
-      skippedFiles.push({ path: rel, reason: 'Larger than 5 MB (not opened)' });
       continue;
     }
     scanned += 1;
     if (isUntracked) scannedUntracked += 1;
     const checkSecrets = !LOCKFILES.has(name);
-    for (const finding of scanText(readFileSync(abs, 'utf8'), matchers, {
-      checkSecrets,
-    })) {
+    for (const finding of scanText(text, matchers, { checkSecrets })) {
       findings.push({ path: rel, untracked: isUntracked, ...finding });
     }
   }
@@ -1061,6 +1576,41 @@ function scanRepo(root, config, configRel) {
   // A folder entry counts each file under it; every other entry is one file.
   const notScannedFiles = skipped.reduce((sum, s) => sum + (s.files ?? 1), 0);
   return { findings, skipped, notScannedFiles, scanned, scannedUntracked };
+}
+
+// What a push can publish beyond the files on disk: earlier commits, and the committed version of a
+// file with uncommitted changes. Neither is scanned, so the report says so.
+function gitState(root) {
+  const count = runGit(root, ['rev-list', '--count', 'HEAD']);
+  const commits = count.status === 0 ? Number(count.stdout.trim()) : 0;
+  const status = runGit(root, [
+    'status',
+    '--porcelain',
+    '-z',
+    '--no-renames',
+    '--untracked-files=no',
+    '--',
+    '.',
+  ]);
+  // Before the first commit, every file is staged, so count only a file that differs from the index.
+  const uncommittedFiles = (status.stdout ?? '')
+    .split('\0')
+    .filter((entry) => entry && (commits > 0 || entry[1] !== ' ')).length;
+  return { historyScanned: false, commits, uncommittedFiles };
+}
+
+function gitStateLines({ commits, uncommittedFiles }) {
+  const lines = [
+    commits
+      ? `⚠️ Git history was not scanned: ${plural(commits, 'commit')} can still hold text and files that are gone from the working tree.`
+      : 'ℹ️ Git history was not scanned: this repository has no commits yet.',
+  ];
+  if (uncommittedFiles) {
+    lines.push(
+      `⚠️ ${plural(uncommittedFiles, 'tracked file')} ${uncommittedFiles === 1 ? 'has' : 'have'} uncommitted changes: the scan read the files on disk, and a push publishes the committed version.`,
+    );
+  }
+  return lines;
 }
 
 // ---------- Output ----------
@@ -1175,7 +1725,7 @@ function renderMarkdown(report) {
       : '';
     out.push(`* \`${s.path}\`${files} - ${s.reason}`);
   }
-  out.push('');
+  out.push('', ...gitStateLines(report.git));
   out.push(summaryLine(findings.length, report.notScannedFiles));
   return out.join('\n');
 }
@@ -1290,6 +1840,7 @@ function main() {
         },
       },
       notes,
+      git: gitState(root),
       ...result,
     };
     console.log(
