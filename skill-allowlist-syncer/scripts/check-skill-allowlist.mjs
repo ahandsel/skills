@@ -20,18 +20,28 @@
 //   * A new script entry goes to `permissions.ask`, never to `permissions.allow`.
 //   * An existing script entry of either form is in sync when it is in either `allow` or `ask`, so
 //     a script entry that a human promoted to `allow` (because it is read-only) stays there.
-//   * A stale script entry of either form is removed from whichever list holds it.
+//   * A script or `Skill(<name>)` entry in `permissions.deny`, and a `Skill(<name>)` entry in
+//     `permissions.ask`, is a human decision too: it is in sync and stays where it is.
+//   * A stale script entry of either form is removed from `allow` or `ask`, whichever holds it.
 //   * A legacy wildcard entry `Bash(<runner> */<skill>/<path-in-skill>:*)` is rewritten to the
 //     `*` form in the list that holds it, so a promotion to `allow` is kept.
 //   * Library modules get no entry: files under a `lib/` folder and files named `lib.mjs`.
 //     Files under `tests/` folders get no entry either.
-// * When the skills directory is the repository root (`skills.directory: "."`), script paths carry
-//   no prefix, and an entry counts as managed only when its first folder is a current skill folder
-//   or is named by a `Skill(<folder>)` entry in the settings file (a skill deleted since the last
-//   sync), so entries for root tooling such as `scripts/` or a missing `tools/` folder are kept.
-//   The same rule decides whether a wildcard entry is managed, whatever the skills directory.
+// * What `--write` may remove: only a script entry that the syncer can prove it manages.
+//   * Its path has no space, no extra `*`, and no dot, `tests`, or `node_modules` folder, and its runner
+//     fits its extension, because the syncer never writes such an entry.
+//   * It points into a current skill folder where the file is missing or is a library module, or into
+//     a skill that is gone from the disk. At the repository root, a `Skill(<folder>)` entry has to
+//     name that skill, because a missing folder can be anything, such as `tools/`.
+//   * A wildcard entry for a skill that is gone can also belong to a user-level skill of that name, so
+//     it is removed only together with its repo-relative form.
+//   Every other entry is kept, such as one for root tooling in `scripts/`.
+// * A `Skill(...)` entry is never removed. A plain `Skill(<name>)` entry that fits no skill folder can
+//   name a user-level or built-in skill, so it is listed as unknown, and it is not drift. An entry
+//   with `:`, `*`, or a space, such as `Skill(<plugin>:<skill>)`, belongs to the user.
+// * A symbolic link to a skill folder or to a script counts like the folder or the script itself.
 // * Default mode prints a report and exits 1 when drift is detected so it can be wired into a test or CI step.
-// * With `--write`, edits `.claude/settings.json`: adds missing entries and removes stale ones for both groups.
+// * With `--write`, edits `.claude/settings.json`: adds missing entries and removes stale script entries.
 // * Entries that belong to neither managed group (other `Bash(...)`, `Read(...)`, `WebSearch`, etc.) are
 //   never reordered, rewritten, or removed.
 // * Skill names come from the `name:` frontmatter field in each `SKILL.md`, falling back to the directory name if missing.
@@ -44,11 +54,18 @@
 //
 // Output:
 // * Human-readable report listing, for both managed groups (skills and scripts), the entries
-//   already in sync (per list), the entries to add, and the stale entries to remove (per list).
+//   already in sync (per list), the entries to add, the unknown `Skill(<name>)` entries that are
+//   kept, and the stale script entries to remove (per list).
 // * Final status line: `result:ok`, `result:drift`, or `result:written`.
 // * Exit codes: 0 = in sync (or successful write), 1 = drift detected in check mode, 2 = configuration error.
 //
 // Version history:
+// * v3.3 - 2026-12-17 - Remove only a script entry that is provably stale. Keep every `Skill(...)`
+//                       entry, and list an unknown one, so plugin, built-in, and user-level skills
+//                       survive `--write`. Follow a symbolic link to a skill folder or a script.
+//                       Treat an entry in `deny`, and a `Skill(<name>)` entry in `ask`, as in sync.
+//                       Exit 2 when the settings or a permission list has the wrong type, and print
+//                       the whole report through a pipe.
 // * v3.2 - 2026-12-08 - Write the wildcard form as `Bash(<runner> */<skill>/<path-in-skill>*)`,
 //                       because Claude Code reads the `*` in a rule that ends in `:*` literally,
 //                       so the `:*` wildcard form never matched. Rewrite a legacy `:*` wildcard
@@ -77,6 +94,7 @@
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
+  lstatSync,
   readFileSync,
   readdirSync,
   statSync,
@@ -84,7 +102,7 @@ import {
 } from 'node:fs';
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
-const SKILL_ENTRY_RE = /^Skill\(([^)]+)\)$/;
+const SKILL_ENTRY_RE = /^Skill\(([^)\s:*]+)\)$/;
 // A script entry whose path starts with this prefix is the wildcard form, relative to the skill.
 const WILDCARD_PREFIX = '*/';
 // Suffixes of the two script entry forms. The repo-relative form uses the `:*` prefix syntax.
@@ -144,14 +162,18 @@ function printUsage() {
       '    script that a human promoted to allow stays there.',
       '  * Promoting a wildcard form to allow also approves any file with the same relative',
       '    path anywhere on disk, such as /tmp/x/<skill>/<path>.',
-      '  * A stale script entry of either form is removed from whichever list holds it.',
+      '  * A script or Skill entry in permissions.deny, and a Skill entry in',
+      '    permissions.ask, is in sync too and stays there.',
+      '  * A stale script entry of either form is removed from allow or ask. It is stale',
+      '    when its file is missing from a skill folder or is a library module, or when its',
+      '    skill is gone and a Skill(<folder>) entry still names it. The wildcard form of a',
+      '    skill that is gone is removed only together with the repo-relative form.',
+      '  * A Skill(...) entry is never removed. One that fits no skill folder is listed as',
+      '    unknown, because it can name a user-level or built-in skill.',
       '  * A legacy wildcard entry ending in :* is rewritten to end in * in the list that',
       '    holds it: Claude Code reads the * in a rule that ends in :* literally.',
       '  * Library modules (files under a lib/ folder and files named lib.mjs) and files',
       '    under tests/ folders get no entry.',
-      '  * With a skills directory of ".", a script entry is managed only when its first',
-      '    folder is a skill folder or is named by a Skill(<folder>) entry; the same rule',
-      '    applies to every wildcard entry.',
       '  * Other entries are never reordered, rewritten, or removed.',
       '',
       'Exit codes:',
@@ -217,6 +239,11 @@ function findRepoRoot(explicit) {
   return result.stdout.trim();
 }
 
+const PERMISSION_LISTS = ['allow', 'ask', 'deny'];
+
+const isPlainObject = (value) =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
 function readSettings(repoRoot) {
   const path = join(repoRoot, '.claude', 'settings.json');
   if (!existsSync(path)) {
@@ -233,6 +260,17 @@ function readSettings(repoRoot) {
     json = JSON.parse(raw);
   } catch (err) {
     throw new ConfigError(`invalid JSON in ${path}: ${err.message}`);
+  }
+  // Stop on a wrong type, because a write would replace the value that the user has there.
+  if (!isPlainObject(json))
+    throw new ConfigError(`expected a JSON object in ${path}`);
+  const { permissions } = json;
+  if (permissions !== undefined && !isPlainObject(permissions))
+    throw new ConfigError(`"permissions" is not an object in ${path}`);
+  for (const key of PERMISSION_LISTS) {
+    const list = permissions?.[key];
+    if (list !== undefined && !Array.isArray(list))
+      throw new ConfigError(`"permissions.${key}" is not an array in ${path}`);
   }
   return { path, json };
 }
@@ -275,12 +313,23 @@ function readSkillName(skillMdPath, fallbackDirName) {
   return name.length > 0 ? name : fallbackDirName;
 }
 
-// Every immediate `<skills-dir>/*/` directory that contains a `SKILL.md` is a skill.
+// What a path is, following symbolic links. A missing path or a dangling link gives false for both.
+function statKind(path) {
+  try {
+    const stats = statSync(path);
+    return { isDirectory: stats.isDirectory(), isFile: stats.isFile() };
+  } catch {
+    return { isDirectory: false, isFile: false };
+  }
+}
+
+// Every immediate `<skills-dir>/*/` directory that contains a `SKILL.md` is a skill, and so is a
+// symbolic link to one.
 function listSkillDirs(skillsDir) {
   const dirs = [];
   for (const entry of readdirSync(skillsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
     const dir = join(skillsDir, entry.name);
+    if (!statKind(dir).isDirectory) continue;
     if (!existsSync(join(dir, 'SKILL.md'))) continue;
     dirs.push({ name: entry.name, dir });
   }
@@ -311,8 +360,8 @@ function collectScriptFiles(dir, inLibrary = false, out = null) {
         found,
       );
     } else if (
-      entry.isFile() &&
-      SCRIPT_EXTENSIONS.includes(extname(entry.name))
+      SCRIPT_EXTENSIONS.includes(extname(entry.name)) &&
+      statKind(full).isFile
     ) {
       if (inLibrary || LIBRARY_FILES.has(entry.name))
         found.libraries.push(full);
@@ -353,7 +402,7 @@ function collectScriptEntries(skillDirs, repoRoot) {
 // deleted since the last sync still counts as a skill until its entries are reconciled.
 function collectSkillEntryNames(permissions) {
   const names = new Set();
-  for (const key of ['allow', 'ask', 'deny']) {
+  for (const key of PERMISSION_LISTS) {
     for (const entry of stringEntries(permissions?.[key])) {
       const match = entry.match(SKILL_ENTRY_RE);
       if (match) names.add(match[1]);
@@ -365,54 +414,88 @@ function collectSkillEntryNames(permissions) {
 const stringEntries = (list) =>
   Array.isArray(list) ? list.filter((e) => typeof e === 'string') : [];
 
-// Build a predicate that recognises any managed script entry, including stale ones whose
-// script has been deleted, so the syncer can reconcile them.
-// A skill path (relative to the skills directory) is managed only when its first folder is a
-// current skill folder or is named by a `Skill(<folder>)` entry (a skill deleted since the last
-// sync). Absolute, home, dot-folder, wildcard, and parent paths, and other folders (such as root
-// `scripts/` tooling or a missing `tools/` folder), stay unmanaged.
-// * Wildcard form `*/<skill>/...`, ending in `*` or the legacy `:*`: the rest of the path is
-//   a skill path.
-// * Repo-relative form, which must end in `:*`, skills directory below the root: the path must
-//   start with `<skills-rel>/`.
-// * Repo-relative form, skills directory at the root (`.`): the path is a skill path.
-function buildScriptEntryMatcher(skillsRel, skillDirs, skillEntryNames) {
+const isLibraryPath = (segments) =>
+  segments.slice(0, -1).some((part) => LIBRARY_DIRS.has(part)) ||
+  LIBRARY_FILES.has(segments.at(-1));
+
+// Whether anything is at the path, including a dangling link, which can be a skill that is linked
+// on another machine.
+function pathExists(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Build a predicate for a stale script entry: one that this script wrote for a file that is gone, or
+// for a library module. It must be certain, because `--write` removes the entry. An entry that this
+// script never writes is the user's own, also when it names a file in a skill folder: a path with a
+// space or an extra `*`, a runner that does not fit the extension, or a dot, `tests`, or
+// `node_modules` folder. `entries` holds every entry of the permission lists.
+function buildStaleScriptMatcher(
+  { skillsDir, skillsRel, skillDirs },
+  skillEntryNames,
+  entries,
+) {
   const skillFolders = new Set(skillDirs.map((s) => s.name));
-  const isSkillPath = (path) => {
-    if (/^[/~.*]/.test(path) || path.includes('\\')) return false;
-    const slash = path.indexOf('/');
-    if (slash <= 0) return false;
-    const first = path.slice(0, slash);
-    return skillFolders.has(first) || skillEntryNames.has(first);
-  };
   const prefix = skillsRel === '.' ? '' : `${skillsRel}/`;
   return (entry) => {
-    const match = typeof entry === 'string' && entry.match(SCRIPT_ENTRY_RE);
+    const match = entry.match(SCRIPT_ENTRY_RE);
     if (!match) return false;
-    const [, , path, suffix] = match;
-    if (path.startsWith(WILDCARD_PREFIX))
-      return isSkillPath(path.slice(WILDCARD_PREFIX.length));
-    if (suffix !== RELATIVE_SUFFIX) return false;
-    if (prefix) return path.startsWith(prefix);
-    return isSkillPath(path);
+    const [, head, path, suffix] = match;
+    const isWildcard = path.startsWith(WILDCARD_PREFIX);
+    if (!isWildcard && (suffix !== RELATIVE_SUFFIX || !path.startsWith(prefix)))
+      return false;
+    const skillPath = path.slice(
+      isWildcard ? WILDCARD_PREFIX.length : prefix.length,
+    );
+    if (/[\s*\\]/.test(skillPath)) return false;
+    if (head !== `Bash(${SCRIPT_RUNNERS[extname(skillPath)]} `) return false;
+    const segments = skillPath.split('/');
+    const isOwnPath = segments.every(
+      (part) => part && !/^[.~]/.test(part) && !SKIP_DIRS.has(part),
+    );
+    if (segments.length < 2 || !isOwnPath) return false;
+
+    const [folder] = segments;
+    if (skillFolders.has(folder)) {
+      return (
+        !pathExists(join(skillsDir, skillPath)) ||
+        isLibraryPath(segments.slice(1))
+      );
+    }
+    // The skill is gone. At the repository root, a missing folder can be anything, such as `tools/`,
+    // so a `Skill(<folder>)` entry has to name it. A wildcard entry can belong to a user-level skill
+    // of that name, so it also needs its repo-relative form, which only this script writes.
+    if (pathExists(join(skillsDir, folder))) return false;
+    const isNamed = skillEntryNames.has(folder);
+    if (!isWildcard) return isNamed || prefix !== '';
+    return (
+      isNamed && entries.has(`${head}${prefix}${skillPath}${RELATIVE_SUFFIX})`)
+    );
   };
 }
 
-// Bucket the `Skill(<name>)` entries of `permissions.allow` against the desired set.
-function bucketSkills(allowlist, desired) {
-  const inSync = new Set();
-  const toRemove = new Set();
-  for (const entry of stringEntries(allowlist)) {
-    if (!SKILL_ENTRY_RE.test(entry)) continue;
-    if (desired.has(entry)) inSync.add(entry);
-    else toRemove.add(entry);
-  }
-  const toAdd = [...desired].filter((want) => !inSync.has(want));
-  return {
-    inSync: [...inSync],
-    toAdd,
-    toRemove: [...toRemove],
-  };
+// Bucket the `Skill(<name>)` entries against the desired set. An entry in any list is in sync. A
+// plain entry in `allow` that fits no skill folder is unknown: it is listed and kept.
+function bucketSkills(permissions, desired) {
+  const inList = (key) => [
+    ...new Set(stringEntries(permissions?.[key]).filter((e) => desired.has(e))),
+  ];
+  const inSync = inList('allow');
+  const inSyncElsewhere = [...new Set([...inList('ask'), ...inList('deny')])];
+  const unknown = [
+    ...new Set(
+      stringEntries(permissions?.allow).filter(
+        (entry) => SKILL_ENTRY_RE.test(entry) && !desired.has(entry),
+      ),
+    ),
+  ];
+  const found = new Set([...inSync, ...inSyncElsewhere]);
+  const toAdd = [...desired].filter((want) => !found.has(want));
+  return { inSync, inSyncElsewhere, unknown, toAdd };
 }
 
 // The current form of a managed script entry: a legacy wildcard entry that ends in `:*` becomes
@@ -427,9 +510,13 @@ function toCurrentForm(entry) {
 }
 
 // Bucket the managed script entries of `allow` and `ask` against the desired set.
-// An entry in either list is in sync; a legacy wildcard entry whose current form is desired is
-// rewritten in the same list; a missing entry is added to `ask`.
-function bucketScripts(allowlist, asklist, desired, isManaged) {
+// An entry in either list, or in `deny`, is in sync; a legacy wildcard entry whose current form is
+// desired is rewritten in the same list; a missing entry is added to `ask`.
+function bucketScripts(
+  { allow: allowlist, ask: asklist, deny },
+  desired,
+  isManaged,
+) {
   const scan = (list) => {
     const inSync = new Set();
     const toRewrite = new Map();
@@ -446,10 +533,12 @@ function bucketScripts(allowlist, asklist, desired, isManaged) {
   };
   const allow = scan(allowlist);
   const ask = scan(asklist);
+  const denied = new Set(stringEntries(deny).filter((e) => desired.has(e)));
   const toAdd = [...desired].filter(
-    (want) => !allow.keep.has(want) && !ask.keep.has(want),
+    (want) => !allow.keep.has(want) && !ask.keep.has(want) && !denied.has(want),
   );
   return {
+    inSyncDeny: [...denied],
     inSyncAllow: [...allow.inSync],
     inSyncAsk: [...ask.inSync],
     keepAllow: [...allow.keep],
@@ -503,15 +592,6 @@ function main() {
   // An empty relative path means the skills directory is the repo root (`.`).
   const skillsRel = toPosix(relative(repoRoot, skillsDir)) || '.';
   const skillDirs = listSkillDirs(skillsDir);
-  const isManagedScript = buildScriptEntryMatcher(
-    skillsRel,
-    skillDirs,
-    collectSkillEntryNames(settings?.permissions),
-  );
-  const isManagedAllow = (entry) =>
-    typeof entry === 'string' &&
-    (SKILL_ENTRY_RE.test(entry) || isManagedScript(entry));
-
   const desiredSkills = collectSkillEntries(skillDirs);
   const {
     entries: desiredScripts,
@@ -519,12 +599,19 @@ function main() {
     libraries,
   } = collectScriptEntries(skillDirs, repoRoot);
 
-  const allowlist = Array.isArray(settings?.permissions?.allow)
-    ? settings.permissions.allow
-    : [];
-  const asklist = Array.isArray(settings?.permissions?.ask)
-    ? settings.permissions.ask
-    : [];
+  const permissions = settings.permissions ?? {};
+  const isStaleScript = buildStaleScriptMatcher(
+    { skillsDir, skillsRel, skillDirs },
+    collectSkillEntryNames(permissions),
+    new Set(PERMISSION_LISTS.flatMap((key) => stringEntries(permissions[key]))),
+  );
+  const isManagedScript = (entry) =>
+    desiredScripts.has(toCurrentForm(entry)) || isStaleScript(entry);
+  const isManagedAllow = (entry) =>
+    desiredSkills.has(entry) || isManagedScript(entry);
+
+  const allowlist = permissions.allow ?? [];
+  const asklist = permissions.ask ?? [];
   const otherAllow = stringEntries(allowlist).filter(
     (entry) => !isManagedAllow(entry),
   ).length;
@@ -532,13 +619,8 @@ function main() {
     (entry) => !isManagedScript(entry),
   ).length;
 
-  const skills = bucketSkills(allowlist, desiredSkills);
-  const scripts = bucketScripts(
-    allowlist,
-    asklist,
-    desiredScripts,
-    isManagedScript,
-  );
+  const skills = bucketSkills(permissions, desiredSkills);
+  const scripts = bucketScripts(permissions, desiredScripts, isManagedScript);
 
   console.log(`🔍 settings:           ${settingsPath}`);
   console.log(`🔍 skills_dir:         ${skillsDir}`);
@@ -554,7 +636,16 @@ function main() {
   console.log('== Skills (permissions.allow) ==');
   printEntries('Already in sync', skills.inSync, '✅');
   printEntries('To add to allow', skills.toAdd, '➕');
-  printEntries(`To remove from allow (${staleLabel})`, skills.toRemove, '➖');
+  printEntries(
+    'Already in sync in ask or deny (kept there)',
+    skills.inSyncElsewhere,
+    '✅',
+  );
+  printEntries(
+    'Unknown, kept in allow (no skill folder has this name)',
+    skills.unknown,
+    '⚠️',
+  );
 
   console.log('== Scripts (new entries go to permissions.ask) ==');
   printEntries(
@@ -563,6 +654,11 @@ function main() {
     '✅',
   );
   printEntries('Already in sync in ask', scripts.inSyncAsk, '✅');
+  printEntries(
+    'Already in sync in deny (kept there)',
+    scripts.inSyncDeny,
+    '✅',
+  );
   printEntries('To add to ask', scripts.toAdd, '➕');
   const rewriteLabel =
     'legacy wildcard form: Claude Code reads its * literally';
@@ -590,10 +686,7 @@ function main() {
   const addAllow = skills.toAdd.length;
   const addAsk = scripts.toAdd.length;
   const toAdd = addAllow + addAsk;
-  const toRemove =
-    skills.toRemove.length +
-    scripts.toRemoveAllow.length +
-    scripts.toRemoveAsk.length;
+  const toRemove = scripts.toRemoveAllow.length + scripts.toRemoveAsk.length;
   const toRewrite = scripts.toRewriteAllow.length + scripts.toRewriteAsk.length;
 
   if (toAdd + toRemove + toRewrite === 0) {
@@ -601,7 +694,7 @@ function main() {
       `✅ Permissions already in sync. ${desiredSkills.size} skill(s), ${scriptCount} script(s) (${desiredScripts.size} entries) checked.`,
     );
     console.log('result:ok');
-    process.exit(0);
+    return;
   }
 
   if (!args.write) {
@@ -610,15 +703,15 @@ function main() {
     );
     console.log('Re-run with --write to apply the changes.');
     console.log('result:drift');
-    process.exit(1);
+    // Set the exit code and return: process.exit() can cut off a large report in a pipe.
+    process.exitCode = 1;
+    return;
   }
 
-  if (!settings.permissions || typeof settings.permissions !== 'object') {
-    settings.permissions = {};
-  }
+  settings.permissions ??= {};
   const keepAllow = [
     ...scripts.keepAllow.sort(byInsensitive),
-    ...[...desiredSkills].sort(byInsensitive),
+    ...[...skills.inSync, ...skills.toAdd].sort(byInsensitive),
   ];
   const keepAsk = [...scripts.keepAsk, ...scripts.toAdd].sort(byInsensitive);
   const newAllow = rebuildList(allowlist, isManagedAllow, keepAllow);
@@ -638,7 +731,6 @@ function main() {
     );
   }
   console.log(`result:written`);
-  process.exit(0);
 }
 
 main();
