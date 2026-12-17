@@ -43,12 +43,14 @@ gh pr view "$PR" --json number,title,body,url,baseRefName,headRefName,headRefOid
 BASE_BRANCH=$(gh pr view "$PR" --json baseRefName --jq .baseRefName)
 git fetch origin "$BASE_BRANCH" "pull/$PR/head"
 HEAD_SHA=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
-MERGE_BASE=$(git merge-base "origin/$BASE_BRANCH" "$HEAD_SHA")
+BASE_SHA=$(git rev-parse "origin/$BASE_BRANCH")
+MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+echo "base $BASE_SHA, head $HEAD_SHA, merge base $MERGE_BASE"
 
 git log --oneline "$MERGE_BASE..$HEAD_SHA"                      # the commits that merge
 git diff --name-status --find-renames "$MERGE_BASE" "$HEAD_SHA" # every changed path
-git rev-list --count "$HEAD_SHA..origin/$BASE_BRANCH"           # how far the head is behind the base
-git merge-tree --write-tree "origin/$BASE_BRANCH" "$HEAD_SHA"   # exits 1 and names the files that conflict
+git rev-list --count "$HEAD_SHA..$BASE_SHA"                     # how far the head is behind the base
+git merge-tree --write-tree "$BASE_SHA" "$HEAD_SHA"             # exits 1 and names the files that conflict
 ```
 
 Diff from the merge base, not from the tip of the base branch, so the audit lists only what the branch changes, even after the base has moved on.
@@ -59,9 +61,27 @@ Then collect the merge state that no file shows: the CI results, and every revie
 
 ```bash
 gh pr checks "$PR"
-gh api "repos/{owner}/{repo}/pulls/$PR/comments" --paginate # inline review comments
-gh pr view "$PR" --comments                                 # reviews and general comments
+gh pr view "$PR" --comments # reviews and general comments
+
+# The inline review threads, with their resolved and outdated state
+gh api graphql --paginate -F owner='{owner}' -F repo='{repo}' -F number="$PR" -f query='
+  query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+    repository(owner: $owner, name: $repo) {
+      pullRequest(number: $number) {
+        reviewThreads(first: 100, after: $endCursor) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            isResolved isOutdated path line
+            comments(first: 100) { totalCount nodes { author { login } body } }
+          }
+        }
+      }
+    }
+  }' --jq '.data.repository.pullRequest.reviewThreads.nodes[]'
 ```
+
+Read the threads from GraphQL, because the REST comments endpoint does not say which threads are resolved.
+A thread that is outdated and not resolved is still open.
 
 The `gh-pr-reporter` skill, when installed, collects all three kinds of comments into one report.
 With no shell at all, treat the diff presented to you as complete, and record in the report that every command gate became an inspection.
@@ -136,15 +156,19 @@ git status --porcelain # a gate that wrote files left its finding here
 ```
 
 When the head is behind its base, the gates have to pass on the merge result too, because that is what lands.
-For a pull request, fetch the test merge that GitHub keeps into a ref named for this pull request, and add a second worktree at that ref.
-Do not use `FETCH_HEAD`: parallel audits in the same checkout share it, so another audit's fetch can replace it between the two commands.
+Build that merge from the two SHAs of Step 1 in a second worktree, for a pull request and for a branch alike.
+Do not use the test merge that GitHub keeps at `pull/<number>/merge`: GitHub refreshes it late, so it often merges into an older base.
 
 ```bash
-git fetch origin "+pull/$PR/merge:refs/audit/pr-$PR-merge"
-git worktree add --detach "$AUDIT_DIR/merge" "refs/audit/pr-$PR-merge"
+git worktree add --detach "$AUDIT_DIR/merge" "$BASE_SHA"
+cd "$AUDIT_DIR/merge"
+git -c core.hooksPath=/dev/null -c commit.gpgSign=false -c user.name=audit -c user.email=audit@example.invalid merge --no-ff --no-edit "$HEAD_SHA"
+git log -1 --format='%P' # the base SHA, then the head SHA
 ```
 
-For a branch, merge the base inside the head worktree.
+The settings keep the repository's hooks, a signing prompt, and the user's name out of this local commit.
+When the merge stops on a conflict, the conflict is the finding: record the gates on the merge result as unverified.
+Otherwise, install the dependencies and run the gates there as in the head worktree.
 A gate that passes on the head and fails on the merge result is a finding, because the branch and the base conflict in behavior even where the text merges cleanly.
 
 When the repository has no type checker for its language, nothing checks a script before it runs, so a misspelled property, a misplaced argument, or a wrong import surfaces only at runtime.
@@ -353,9 +377,8 @@ With no findings at all, name what you examined and why the branch is safe.
 Do not invent a finding to look thorough.
 
 Once the report is done, remove each audit worktree with `git worktree remove --force` from the user's checkout, because they hold nothing but the audit's own output.
-Then delete the merge ref from Step 3, if you fetched one, with `git update-ref -d "refs/audit/pr-$PR-merge"`.
 
-Done when the report opens with one verdict and those five items, carries every section above, `git worktree list` shows no worktree of this audit, and `git for-each-ref refs/audit/` shows no ref of this audit.
+Done when the report opens with one verdict and those five items, carries every section above, and `git worktree list` shows no worktree of this audit.
 
 <!-- Links -->
 
