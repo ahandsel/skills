@@ -17,6 +17,8 @@
 // * to-prompt: an <available_skills> XML block on stdout.
 // * Exit codes: 0 = success, 1 = validation or parse error, 2 = usage or configuration error, such as a path that does not exist or a missing js-yaml.
 // Version history:
+// * v1.14 - 2026-12-17 - Normalize an absolute skill path as a relative one already was, so '/abs/my-skill/.' and '/abs/my-skill/./SKILL.md' no longer fail as "Directory name '.' must match skill name".
+//   Print the whole validate error list when stderr is a pipe, instead of exiting before it is written.
 // * v1.13 - 2026-12-16 - Accept the Claude Code field 'arguments'.
 //   Add '--claude': validate then requires 'arguments', 'argument-hint', and 'allowed-tools' and checks their values the way Claude Code reads them, and read-properties also prints 'arguments' and 'argument-hint'.
 //   Without the flag, every skill that passed before still passes.
@@ -51,7 +53,7 @@ import {
   resolve,
 } from 'node:path';
 
-const VERSION = '1.13';
+const VERSION = '1.14';
 const MAX_SKILL_NAME_LENGTH = 64;
 const MAX_DESCRIPTION_LENGTH = 1024;
 const MAX_COMPATIBILITY_LENGTH = 500;
@@ -142,7 +144,8 @@ function isSkillMdFile(path) {
 }
 
 function resolveSkillDir(path) {
-  const resolved = isAbsolute(path) ? path : resolve(path);
+  // resolve() also drops a trailing '.' or '/', which the folder name check would read as the name.
+  const resolved = resolve(path);
   if (!existsSync(resolved)) {
     usageError(`Path does not exist: ${path}`);
   }
@@ -564,7 +567,9 @@ function runValidate(skillPath, options) {
     for (const error of errors) {
       console.error(`  - ${error}`);
     }
-    process.exit(1);
+    // Not process.exit(), which can cut off a long list in a pipe.
+    process.exitCode = 1;
+    return;
   }
   console.log(`✅ Valid skill: ${skillDir}`);
 }

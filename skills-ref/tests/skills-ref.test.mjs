@@ -4,6 +4,8 @@
 //   The YAML cases at the end pin the js-yaml behavior that the hand-written parser of v1.4 and v1.5 got wrong (comments after quoted values, multiline and folded scalars, and duplicate keys).
 // Usage:
 //   node --test skills-ref/tests/skills-ref.test.mjs
+// Version history:
+// * 2026-12-17 - Add cases for absolute paths with '.' or a trailing slash, a long error list in a pipe, the frontmatter delimiters, CRLF, a BOM, a missing description, and an argument name that starts with a digit.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -544,6 +546,8 @@ for (const [field, value, expected] of [
   ['arguments', '{a: b}', /'arguments' must be a space-separated string/],
   ['arguments', 'issue, branch', /invalid names: "issue,"/],
   ['arguments', '[$file, 1]', /invalid names: "\$file", 1\./],
+  ['arguments', '1st', /invalid names: "1st"/],
+  ['arguments', '["2nd"]', /invalid names: "2nd"/],
   ['argument-hint', '[file]', /Put the hint in quotes/],
   ['argument-hint', '""', /'argument-hint' must be a non-empty string/],
   ['allowed-tools', '[]', /'allowed-tools' must be a non-empty string or a/],
@@ -676,3 +680,94 @@ for (const [extra, position] of [
     }
   });
 }
+
+test('every command accepts an absolute path with a dot or a trailing slash', () => {
+  const root = skillDir({ 'my-skill/SKILL.md': skillMd() });
+  const dir = join(root, 'my-skill');
+  for (const path of [
+    `${dir}/.`,
+    `${dir}/`,
+    `${dir}/../my-skill`,
+    `${dir}/./SKILL.md`,
+  ]) {
+    const { status, stdout, stderr } = cli(['validate', path]);
+    assert.equal(status, 0, stderr);
+    assert.equal(stdout, `✅ Valid skill: ${dir}\n`, path);
+    assert.equal(cli(['read-properties', path]).status, 0, path);
+    assert.match(cli(['to-prompt', path]).stdout, /<name>\nmy-skill\n/, path);
+  }
+  // The real folder name is still checked.
+  const other = skillDir({ 'other/SKILL.md': skillMd() });
+  const { status, stderr } = cli(['validate', join(other, 'other', '/.')]);
+  assert.equal(status, 1);
+  assert.match(stderr, /Directory name 'other' must match skill name/);
+});
+
+test('a long validate error list reaches a slow reader in full', () => {
+  const entries = Array.from(
+    { length: 4000 },
+    (_, i) => `  ${'entry-'.repeat(5)}${i}: ${i}\n`,
+  );
+  const root = skillDir({
+    'my-skill/SKILL.md': skillMd({ extra: `metadata:\n${entries.join('')}` }),
+  });
+  const result = spawnSync(
+    'sh',
+    [
+      '-c',
+      '"$@" 2>&1 | { sleep 1; cat; }',
+      'sh',
+      process.execPath,
+      fileURLToPath(new URL('../scripts/skills-ref.mjs', import.meta.url)),
+      'validate',
+      join(root, 'my-skill'),
+    ],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  );
+  assert.ok(result.stdout.length > 100000, `${result.stdout.length}`);
+  assert.ok(result.stdout.endsWith('.\n'));
+});
+
+test('validate rejects frontmatter that is not closed by a whole --- line', () => {
+  for (const content of [
+    'name: my-skill\ndescription: A test skill\n',
+    'name: my-skill\ndescription: A test skill\n---draft\n\n# My Skill\n',
+  ]) {
+    const root = skillDir({ 'my-skill/SKILL.md': `---\n${content}` });
+    const { status, stderr } = cli(['validate', join(root, 'my-skill')]);
+    assert.equal(status, 1);
+    assert.match(
+      stderr,
+      / {2}- SKILL\.md frontmatter not properly closed with ---/,
+    );
+  }
+});
+
+test('a SKILL.md with CRLF line ends or a BOM is read like any other', () => {
+  for (const content of [
+    skillMd().replaceAll('\n', '\r\n'),
+    `\uFEFF${skillMd()}`,
+    `\uFEFF${skillMd().replaceAll('\n', '\r\n')}`,
+  ]) {
+    const root = skillDir({ 'my-skill/SKILL.md': content });
+    const dir = join(root, 'my-skill');
+    const { status, stderr } = cli(['validate', dir]);
+    assert.equal(status, 0, stderr);
+    assert.deepEqual(JSON.parse(cli(['read-properties', dir]).stdout), {
+      name: 'my-skill',
+      description: 'A test skill',
+    });
+  }
+});
+
+test('validate reports a missing description', () => {
+  const root = skillDir({
+    'my-skill/SKILL.md': '---\nname: my-skill\n---\n\n# My Skill\n',
+  });
+  const { status, stderr } = cli(['validate', join(root, 'my-skill')]);
+  assert.equal(status, 1);
+  assert.match(
+    stderr,
+    / {2}- Missing required field in frontmatter: description\n/,
+  );
+});
