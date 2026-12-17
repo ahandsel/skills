@@ -36,7 +36,7 @@ Pick another skill from the tables below, and see [Install](#install) for projec
 
 | Skill                                                 | Description                                                                                                                                            |
 | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [ai-commit](ai-commit/)                               | Draft and apply commit messages from staged changes, following the repository's commit style or a default one.                                         |
+| [ai-commit](ai-commit/)                               | Draft and apply commit messages from your changes, following the repository's commit style or a default one.                                           |
 | [audit-gh-branch-deletion](audit-gh-branch-deletion/) | Verify that one branch holds no work missing from `main`, even after a squash or rebuilt pull request.                                                 |
 | [audit-gh-branches](audit-gh-branches/)               | Audit local and remote branches read-only, classify each one, and save unique work as dated notes.                                                     |
 | [audit-gh-workflow](audit-gh-workflow/)               | Audit one GitHub Actions workflow read-only, then apply only the numbered fixes the user picks.                                                        |
@@ -248,14 +248,15 @@ In Codex, replace the leading `/` with `$`.
 
 Skills that are not in this table need only your agent, and Git for the skills that work on a repository.
 
-| Requirement                                      | Skills                                                                                                                                 |
-| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
-| [Node.js][nodejs] 24 or later                    | Every skill with a `scripts/` folder. Some also run on Node.js 18, as their `SKILL.md` says.                                           |
-| [GitHub CLI][gh-cli], signed in                  | `gh-address-comments`, `gh-cli`, `gh-fix-ci`, `gh-pr-generator`, `gh-pr-reporter`, `gh-pr-triage`, and `pr-auditor` for a pull request |
-| GitHub CLI, optional                             | `audit-gh-branch-deletion` for pull request evidence, and `link-polisher` for issue and pull request titles                            |
-| Figma MCP server, from the official Figma plugin | `extract-copy-from-figma`, `pull-figma-csv`, `pull-figma-md`, and `push-figma-csv`, which also needs edit access to the file           |
-| Mobbin MCP server                                | `mobbin-get-reference` and `mobbin-ui-research`                                                                                        |
-| Another skill from this repository               | `general-en-polisher` needs `link-polisher`, and `push-figma-csv` needs `pull-figma-csv`                                               |
+| Requirement                                      | Skills                                                                                                                                         |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Node.js][nodejs] 24 or later                    | Every skill with a `scripts/` folder. Some also run on Node.js 18, as their `SKILL.md` says.                                                   |
+| [GitHub CLI][gh-cli], signed in                  | `gh-address-comments`, `gh-cli`, `gh-fix-ci`, `gh-pr-generator`, `gh-pr-reporter`, `gh-pr-triage`, and `pr-auditor` for a pull request         |
+| GitHub CLI, optional                             | `audit-gh-branch-deletion` for pull request evidence, and `link-polisher` for issue and pull request titles                                    |
+| Figma MCP server, from the official Figma plugin | `extract-copy-from-figma`, `pull-figma-csv`, `pull-figma-md`, and `push-figma-csv`, which also needs edit access to the file                   |
+| Figma MCP server, optional                       | `link-polisher` for layer names                                                                                                                |
+| Mobbin MCP server                                | `mobbin-get-reference` and `mobbin-ui-research`                                                                                                |
+| Another skill from this repository               | `audit-gh-branches` needs `audit-gh-branch-deletion`, `general-en-polisher` needs `link-polisher`, and `push-figma-csv` needs `pull-figma-csv` |
 
 Bundled scripts need no packages, except in [skills-ref](skills-ref/).
 After you install that skill, run `npm install --prefix <skill-dir>` once, where `<skill-dir>` is its installed folder.
