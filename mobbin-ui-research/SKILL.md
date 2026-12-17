@@ -58,7 +58,8 @@ Then continue with the search immediately.
 
 1. **Explicit**: the user says "mobile app", "iOS", "iPhone", or "Android" -> `ios`.
    The user says "website", "web app", "SaaS", "desktop", or "browser" -> `web`.
-   No disclosure needed.
+   No disclosure needed, except for Android.
+   Mobbin has no Android screens, so an Android request searches `ios`; tell the user, and say that the references are iOS wherever you cite them.
 2. **Inferrable from product name**: if the user names a product that is clearly one platform (for example, "Stripe dashboard" -> web, "Duolingo onboarding" -> ios, "Notion" -> web, "Cash App" -> ios), infer silently.
 3. **Inferrable from category**: if the category strongly implies a platform, infer with a one-line disclosure.
    Defaults:
@@ -77,7 +78,7 @@ Pick the right depth for the user's question.
 Doing the full research workflow on a casual "show me..." question wastes time and tokens; doing a quick lookup on a "research..." question gives a shallow answer.
 
 
-### Mode A - Quick lookup (single fast call)
+### Mode A - Quick lookup (single call)
 
 Use this when the user just wants to **see examples**, not a synthesis.
 Trigger phrases:
@@ -91,7 +92,7 @@ Steps:
 
 1. Resolve the platform (per the platform resolution rules above).
 2. Write **one** concrete query covering the request.
-3. Call `search_screens` with `mode: "fast"` and `limit: 5-10`.
+3. Call `search_screens` with `limit: 5-10`, and the `mode` that fits the query (see [Choosing the mode](#choosing-the-mode)).
 4. Return a short comparison table: `App | Pattern | Notable detail | Mobbin link` - no pattern clusters, and no recommendations section.
 5. End with a one-liner: _"Want me to do a deeper pattern analysis on these?"_
 
@@ -126,6 +127,7 @@ If the user wants more variety after an initial batch, pass prior result IDs via
 
 * `exclude_screen_ids`: an array of screen IDs from previous calls in the same conversation.
   It prevents duplicates and wasted image payload on follow-up searches.
+  Pass at most 100 IDs.
 * `image_format`: defaults to `"webp"` (smaller).
   Only pass `"jpg"` if the client cannot render webp.
 
@@ -160,6 +162,17 @@ Use concrete visual language, not product theory.
 See [`references/query-patterns.md`](references/query-patterns.md) for the full formula and the example catalog with platform-specific tips.
 
 
+### Choosing the mode
+
+The `mode` of `search_screens` depends on the query:
+
+* `standard` - the query names only a screen type, a domain, or an app (for example, "social app user profile screen").
+* `deep` - the query also names states, visible parts, or visual traits (for example, "paywall with a lifetime option and a discount").
+  It drops weak matches, so it can return fewer results than `limit`.
+
+If the tool schema that `ToolSearch` returns lists other values, use the schema.
+
+
 ## Working with results
 
 `search_screens` returns inline base64 images alongside metadata (app name, Mobbin URL, and image URL).
@@ -180,7 +193,7 @@ If a search returns **fewer than 3 results that are clearly relevant** to the us
 1. **Auto-broaden once before reporting back.**
    Strip the most specific term from the query, usually the named component or state, and rerun.
    * Example: `"iOS fintech onboarding signup screen with phone number input progress indicator security message and continue button"` -> drop `"security message"` and `"progress indicator"` -> `"iOS fintech onboarding signup screen with phone number input and continue button"`.
-2. If still fewer than 3 relevant results, **switch `mode` from `"deep"` to `"fast"`** (or the reverse) and try once more.
+2. If still fewer than 3 relevant results, **switch `mode` from `"deep"` to `"standard"`** (or the reverse) and try once more.
    The two pipelines surface different results.
 3. If still thin, **stop and report honestly**: tell the user the query returned limited results, show what you did find, and suggest 2 alternative phrasings they could try (use the templates in [`references/prompt-templates.md`](references/prompt-templates.md)).
 

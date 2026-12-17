@@ -9,7 +9,7 @@
 
 Each query should describe what a person would see on screen.
 Keep it under 500 characters.
-Use `mode: "deep"` for nuanced queries, and `mode: "fast"` for quick lookups.
+Use `mode: "deep"` when the query names states, visible parts, or visual traits, and `mode: "standard"` when it names only a screen type, a domain, or an app.
 
 
 ## Platform-specific guidance
