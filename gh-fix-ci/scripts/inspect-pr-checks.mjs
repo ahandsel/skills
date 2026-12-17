@@ -6,6 +6,8 @@
 // * Purpose: find the failing checks on a pull request, fetch the GitHub Actions log for each one, and cut the log down to the part that explains the failure.
 // * It reads the checks with `gh pr checks --json name,state,bucket,link,startedAt,completedAt,workflow`, the field set that `gh pr checks --help` lists, and treats a check as failing when its `bucket` is `fail` or its `state` is a failure state such as `FAILURE` or `CANCELLED`.
 // * For every failing check it resolves the run id (and job id when present) out of the check's link, reads the run metadata, then pulls the log and extracts a window around the last failure marker.
+// * A check in the `pending` bucket has no result yet, so it is counted and reported with ⚠️, and never as passing.
+// * Without `--pr`, the pull request of the current branch must be open, because `gh pr view` also returns a merged or closed one.
 // * A check whose link points somewhere other than GitHub Actions is reported as `external` and left alone, because only Actions logs are reachable through `gh`.
 // * Every `gh run view` call carries `-R [HOST/]OWNER/REPO`, read from the check's link (or from the pull request url as a fallback), so a pull request url from another repository works from any folder.
 // * Requires the GitHub CLI installed and authenticated, and a path inside a Git repository, which must be the target repository when `--pr` is a number or is omitted.
@@ -18,12 +20,13 @@
 //   node <skill-dir>/scripts/inspect-pr-checks.mjs --help
 //
 // Output:
-// * A text report on stdout by default, one block per failing check, or a JSON object with `pr` and `results` keys when `--json` is given.
+// * A text report on stdout by default, one block per failing check, or a JSON object with `pr`, `pending` (the number of pending checks), and `results` keys when `--json` is given.
 //   Each result keeps the check's link under `detailsUrl`.
-// * Exit codes follow the original tool, where a non-zero exit is the normal result of finding a problem: 0 means no failing check was detected, 1 means either failing checks were analyzed and reported or the inspection could not run, and 2 means the arguments were invalid.
+// * Exit codes follow the original tool, where a non-zero exit is the normal result of finding a problem: 0 means no failing check was detected, also when checks are still pending, 1 means either failing checks were analyzed and reported or the inspection could not run, and 2 means the arguments were invalid.
 // * Because 1 covers both outcomes, read the report rather than the exit code to tell a found failure from a broken run.
 //
 // Version history:
+// * v1.6 - 2026-12-17 - Count the pending checks and report them with ⚠️ instead of "no failing checks detected". Count `STARTUP_FAILURE` as failing, because gh puts it in the `pending` bucket. Stop when the current branch's pull request is merged or closed. Set the exit code instead of calling process.exit() after the report, which cut piped output at 64 KB on macOS.
 // * v1.5 - 2026-12-08 - Request the real `gh pr checks` field set (`name,state,bucket,link,startedAt,completedAt,workflow`) on the first call, instead of `conclusion` and `detailsUrl`, which `gh pr checks` never supported, so every run no longer starts with a failed call. Drop the retry that parsed the available fields out of that error, and the reads of the `conclusion`, `status`, and `detailsUrl` fields, which real `gh` never returns.
 // * v1.4 - 2026-12-08 - Pass `-R [HOST/]OWNER/REPO` to every `gh run view` call, read from the check's details url or the pull request url, so a pull request url from another repository no longer reads run metadata and logs from the current folder's repository.
 // * v1.3 - 2026-12-07 - Generalized for use as a standalone skill: usage lines name <skill-dir> instead of a repository path, and the notes credit the upstream skill.
@@ -39,6 +42,8 @@ const FAILURE_STATES = new Set([
   'cancelled',
   'timed_out',
   'action_required',
+  // gh has no bucket for this state and reports it as pending.
+  'startup_failure',
 ]);
 
 const FAILURE_BUCKETS = new Set(['fail']);
@@ -81,7 +86,7 @@ Options:
   -h, --help          Show this message and exit.
 
 Exit codes:
-  0  No failing check was detected.
+  0  No failing check was detected. Checks can still be pending; the report says so.
   1  Failing checks were analyzed and reported, or the inspection could not run.
   2  The arguments were invalid.
 
@@ -197,7 +202,7 @@ function resolvePr(prValue, repoRoot) {
   if (prValue) {
     return prValue;
   }
-  const result = runGh(['pr', 'view', '--json', 'number'], repoRoot);
+  const result = runGh(['pr', 'view', '--json', 'number,state'], repoRoot);
   if (result.returncode !== 0) {
     const message = (result.stderr || result.stdout || '').trim();
     console.error(`❌ ${message || 'Error: unable to resolve PR.'}`);
@@ -210,6 +215,12 @@ function resolvePr(prValue, repoRoot) {
   }
   if (!data?.number) {
     console.error('❌ Error: no PR number found.');
+    return null;
+  }
+  if (data.state !== 'OPEN') {
+    console.error(
+      `❌ PR #${data.number} of the current branch is ${data.state}, not open. Pass --pr to inspect it anyway.`,
+    );
     return null;
   }
   return String(data.number);
@@ -267,6 +278,10 @@ function isFailing(check) {
     return true;
   }
   return FAILURE_BUCKETS.has(normalizeField(check.bucket));
+}
+
+function isPending(check) {
+  return !isFailing(check) && normalizeField(check.bucket) === 'pending';
 }
 
 // Only the GitHub Actions path counts.
@@ -482,8 +497,11 @@ function indentBlock(text, prefix = '  ') {
     .join('\n');
 }
 
-function renderResults(prNumber, results) {
+function renderResults(prNumber, results, pending) {
   console.log(`❌ PR #${prNumber}: ${results.length} failing checks analyzed.`);
+  if (pending > 0) {
+    console.log(`⚠️ ${pending} more checks are still pending.`);
+  }
 
   for (const result of results) {
     console.log('-'.repeat(60));
@@ -547,6 +565,13 @@ function main() {
   }
 
   const failing = checks.filter(isFailing);
+  const pending = checks.filter(isPending).length;
+  if (failing.length === 0 && pending > 0) {
+    console.log(
+      `⚠️ PR #${prValue}: no failing checks yet, but ${pending} of ${checks.length} checks are still pending.`,
+    );
+    return 0;
+  }
   if (failing.length === 0) {
     console.log(`✅ PR #${prValue}: no failing checks detected.`);
     return 0;
@@ -559,13 +584,14 @@ function main() {
   );
 
   if (options.json) {
-    console.log(JSON.stringify({ pr: prValue, results }, null, 2));
+    console.log(JSON.stringify({ pr: prValue, pending, results }, null, 2));
   } else {
-    renderResults(prValue, results);
+    renderResults(prValue, results, pending);
   }
 
   // Non-zero because failing checks were found, matching the original tool.
   return 1;
 }
 
-process.exit(main());
+// Not process.exit(): it would cut a piped report at 64 KB on macOS.
+process.exitCode = main();
