@@ -130,7 +130,7 @@ Act on each kind:
 | Kind                  | Type | What to do                                                                                                                               |
 | --------------------- | ---- | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | `identical`           | Fact | Nothing; the file reached the base unchanged (possibly at a renamed path).                                                               |
-| `lines-landed`        | Fact | Nothing; the base file changed since the merge base, has every added line at least as often, and no removed line.                        |
+| `lines-landed`        | Fact | Nothing; the base file has every added line at least as often and no removed line, and merging the branch would not change it.           |
 | `deleted-on-both`     | Fact | Nothing; the branch deleted the file, and the base does not have it either.                                                              |
 | `mode-only`           | Lead | Record the permissions change, such as making a script executable, because line checks cannot see it.                                    |
 | `identical-elsewhere` | Lead | The base has the same content at another path; confirm that the base moved or copied this file there on purpose.                         |
@@ -145,6 +145,10 @@ The script counts lines, so a line that the branch added a second time is missin
 Blank and whitespace-only lines count like any other line, so a paragraph split that never reached the base is a lead.
 When a `lines-differ` file has `baseUnchanged: true` in the JSON, the base file still equals its merge-base version, so none of the branch's edits to it reached the base, even when no line is listed.
 A same-content match at another path is only a lead, because common content, such as an empty `__init__.py`, matches by chance.
+
+When a `lines-differ` file has `mergeWouldChange: true` in the JSON, the base has every added line, but the merge does not prove that they are where the branch has them.
+For example, the branch added a guard to one function, and the base added the same line to another one.
+Compare the two versions with `git diff <BASE> <REF> -- <path>`, and treat the line as missing unless the base moved that code on purpose.
 
 A missing line is often a false alarm, because the base may have reworded it, split it, or replaced it with a newer version:
 
@@ -180,7 +184,9 @@ For merge commits, the script runs `git show --remerge-diff`: an empty result me
 
 ### Step 5: Check what else a deletion would affect
 
-The script reports worktrees that have the branch checked out (and whether they are dirty), whether it is the current branch, stashes made on it, other local branches that contain its tip, the local and remote copies, and its upstream with a prediction for `git branch -d`.
+The script reports worktrees that have the branch checked out (and whether they are dirty, or their folder is missing), whether it is the current branch, stashes made on it, other local branches that contain its tip, the local and remote copies, and its upstream with a prediction for `git branch -d`.
+A worktree whose folder is missing is a lead, because its uncommitted changes cannot be read.
+Ask the user whether the folder was deleted on purpose or only moved, and do not run `git worktree prune` yourself.
 Add the PR checks yourself:
 
 * An open PR from the branch: `gh pr list --state open --head <BRANCH>`.
@@ -210,8 +216,9 @@ Wait for the user to choose what to do.
 
 ### scripts/compare-branch-content.mjs
 
-Collects the read-only Git evidence for steps 1 to 5: the refs, tip, merge base, and counts, the `git cherry` marks, the per-file content check (identical blobs and modes, renames and deletions on the base, binary files, added lines missing from the base, removed lines still on the base, and matches in each `--pr-head`), the commit check of every path that a `+` commit touched, the commits with the lead files they touched, the merge commits with their remerge diff, and the local checks.
+Collects the read-only Git evidence for steps 1 to 5: the refs, tip, merge base, and counts, the `git cherry` marks, the per-file content check (identical blobs and modes, renames and deletions on the base, binary files, added lines missing from the base, removed lines still on the base, a three-way merge of each file that looks landed, and matches in each `--pr-head`), the commit check of every path that a `+` commit touched, the commits with the lead files they touched, the merge commits with their remerge diff, and the local checks.
 It compares lines in memory, so a large branch costs one pass per file.
+It merges copies of a file in a temporary folder outside the repository, and removes that folder again.
 
 
 ### references/command-reference.md

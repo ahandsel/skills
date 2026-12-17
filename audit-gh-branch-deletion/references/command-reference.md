@@ -45,21 +45,23 @@ GitHub PR search matches only the title, body, and comments of a PR, not its com
 
 ## Step 3: Check the content against the base
 
-| Check                                     | Command                                                                        |
-| ----------------------------------------- | ------------------------------------------------------------------------------ |
-| Files the branch changed                  | `git diff --name-status <merge-base> <REF>`                                    |
-| Mode and blob of a file on each side      | `git ls-tree <REF> -- <path>` and `git ls-tree <BASE> -- <path>`               |
-| Commit that removed a file from the base  | `git log <BASE> --diff-filter=D -1 -- <path>`                                  |
-| Whether that commit was a rename          | `git show -M --name-status --format= <commit>` (look for `R` and the old path) |
-| Binary file (both counts are `-`)         | `git diff --numstat <merge-base> <REF> -- <path>`                              |
-| Binary file in a PR head                  | `git ls-tree <head-commit> -- <path>`                                          |
-| Lines the branch added or removed         | `git diff -U0 <merge-base> <REF> -- <path>`                                    |
-| Added lines missing from the base         | `grep -vxFf <base-file> <added-lines-file>`                                    |
-| Removed lines the base still has          | `grep -xFf <removed-lines-file> <base-file>`                                   |
-| A distinctive phrase on the base          | `git show <BASE>:<path> \| grep -F "<phrase>"`                                 |
-| Base commits that added a phrase back     | `git log <BASE> --format='%h %s' -S '<phrase>' -- <path>`                      |
-| Paths, modes, and blobs a commit changed  | `git diff-tree -r --raw -M --no-abbrev <hash>`                                 |
-| Lines a commit added or removed in a file | `git show -U0 --format= <hash> -- <path>`                                      |
+| Check                                      | Command                                                                                                     |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| Files the branch changed                   | `git diff --name-status <merge-base> <REF>`                                                                 |
+| Mode and blob of a file on each side       | `git ls-tree <REF> -- <path>` and `git ls-tree <BASE> -- <path>`                                            |
+| Commit that removed a file from the base   | `git log <BASE> --diff-filter=D -1 -- <path>`                                                               |
+| Whether that commit was a rename           | `git show -M --name-status --format= <commit>` (look for `R` and the old path)                              |
+| Binary file (both counts are `-`)          | `git diff --numstat <merge-base> <REF> -- <path>`                                                           |
+| Binary file in a PR head                   | `git ls-tree <head-commit> -- <path>`                                                                       |
+| Lines the branch added or removed          | `git diff -U0 <merge-base> <REF> -- <path>`                                                                 |
+| Added lines missing from the base          | `grep -vxFf <base-file> <added-lines-file>`                                                                 |
+| Removed lines the base still has           | `grep -xFf <removed-lines-file> <base-file>`                                                                |
+| Where the branch and the base still differ | `git diff <BASE> <REF> -- <path>`                                                                           |
+| What a merge would still change            | `git merge-file -p <base-file> <merge-base-file> <branch-file>`, then compare the output with the base file |
+| A distinctive phrase on the base           | `git show <BASE>:<path> \| grep -F "<phrase>"`                                                              |
+| Base commits that added a phrase back      | `git log <BASE> --format='%h %s' -S '<phrase>' -- <path>`                                                   |
+| Paths, modes, and blobs a commit changed   | `git diff-tree -r --raw -M --no-abbrev <hash>`                                                              |
+| Lines a commit added or removed in a file  | `git show -U0 --format= <hash> -- <path>`                                                                   |
 
 Run one `grep` per file, not one per line, because one per line is very slow on a large branch.
 For a file that the branch renamed, check the new path, and treat the old path as a file that the branch deleted.

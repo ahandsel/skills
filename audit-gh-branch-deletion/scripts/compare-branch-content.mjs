@@ -11,10 +11,16 @@
 //   Run `git fetch --no-prune origin` first, so that the remote-tracking copy of a branch that is
 //   gone from the remote stays readable.
 // * A file counts as landed only on proof: the same blob at the same path, or every added line on
-//   the base at least as many times as on the branch while the base file has changed since the
-//   merge base. The same content at another path, a new file the base lacks (even an empty one),
-//   a base file that still equals its merge-base version, and a file that the branch deleted but
-//   the base renamed are leads. Blank and whitespace-only lines count like any other line.
+//   the base at least as many times as on the branch, no removed line left, and a three-way merge
+//   (`git merge-file`) that would leave the base file as it is. The merge catches a line that the
+//   base has in another place. The same content at another path, a new file the base lacks (even an
+//   empty one), a base file that still equals its merge-base version, and a file that the branch
+//   deleted but the base renamed are leads. Blank and whitespace-only lines count like any other
+//   line.
+// * The three-way merge runs on copies in a temporary folder outside the repository, which the
+//   script removes again.
+// * A local branch name wins over a tag with the same name.
+// * A worktree whose folder is missing is a lead, because its uncommitted changes cannot be read.
 // * The content check compares the branch tip with the merge base, so it also checks every path
 //   that a `git cherry` `+` commit touched: a `commit-differs` lead is a path where the branch and
 //   the base disagree in a way those commits explain (a file they deleted that the base still
@@ -35,6 +41,10 @@
 //   review, 2 = usage or Git error.
 //
 // Version history:
+// * v1.3 - 2026-12-17 - Merge each file before it counts as landed, so a line that the base added in
+//   another place is a lead instead of a pass. Check the branch, not a tag with the same name. Keep
+//   going when the folder of a worktree is missing. Set the exit code instead of exiting, so a
+//   piped report is never cut off.
 // * v1.2 - 2026-12-08 - Check every path that a `+` commit touched against the base, so a file
 //   deleted, a line removed, a hunk reverted, or a mode reverted after a squash merge is a
 //   `commit-differs` lead. Keep blank and whitespace-only lines in the line comparison. Report a
@@ -45,14 +55,24 @@
 // * v1.0 - 2026-12-07 - Initial release.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, realpathSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import {
+  existsSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
 // Raised for bad input or a failed Git command; surfaces as exit code 2.
 class UsageError extends Error {}
 
 const MAX_LINES_SHOWN = 10;
 const MAX_RENAME_HOPS = 5;
+// Long enough that no file content looks like a conflict marker.
+const MARKER_SIZE = 211;
 const VALUE_FLAGS = new Set(['--branch', '--base', '--pr-head', '--repo-root']);
 
 let REPO = process.cwd();
@@ -64,7 +84,8 @@ function printUsage() {
       '',
       'Collect read-only Git evidence on whether one branch holds work that is missing',
       'from the base branch. Every item is labeled a fact or a lead for review.',
-      'Each file the branch changed is compared with the base line by line, and each',
+      'Each file the branch changed is compared with the base line by line, and then',
+      'merged three ways, so a line that the base has in another place is a lead. Each',
       'path that a `git cherry` + commit touched is checked too, so a commit that',
       'undid part of the work after a squash merge is a lead (commit-differs).',
       '',
@@ -130,11 +151,11 @@ function parseArgs(argv) {
   return args;
 }
 
-function runGit(args, { cwd = REPO, input } = {}) {
+function runGit(args, { cwd = REPO, input, encoding = 'utf8' } = {}) {
   const result = spawnSync('git', ['-c', 'core.quotePath=false', ...args], {
     cwd,
     input,
-    encoding: 'utf8',
+    encoding,
     maxBuffer: 512 * 1024 * 1024,
   });
   if (result.error)
@@ -186,9 +207,23 @@ function describeRef(ref) {
   return { kind: 'commit', name: null };
 }
 
+// Resolve a ref that describeRef() named. The full name keeps a tag with the same name from
+// winning, because Git looks up tags before branches.
+function resolveRef(ref) {
+  const { kind } = describeRef(ref);
+  const prefix = { local: 'refs/heads/', remote: 'refs/remotes/', commit: '' };
+  return resolveCommit(`${prefix[kind]}${ref}`);
+}
+
+// The branch that HEAD is on, or null when HEAD is detached.
+function currentBranchName() {
+  const full = git(['symbolic-ref', '--quiet', 'HEAD'], { allowFail: true });
+  return full ? full.trim().replace(/^refs\/heads\//, '') : null;
+}
+
 function resolveBase(explicit) {
   if (explicit) {
-    const sha = resolveCommit(explicit);
+    const sha = resolveRef(explicit);
     if (!sha) throw new UsageError(`unknown base: ${explicit}`);
     return { ref: explicit, sha, note: null };
   }
@@ -360,6 +395,95 @@ function diffLines(oldOid, newOid) {
     else if (line.startsWith('-')) removed.push(line.slice(1));
   }
   return { added, removed };
+}
+
+// The exact bytes of a blob, or an empty buffer for a file that did not exist.
+function readBlob(oid) {
+  if (!oid) return Buffer.alloc(0);
+  const result = runGit(['cat-file', 'blob', oid], { encoding: 'buffer' });
+  if (result.status !== 0) throw new UsageError(`could not read blob ${oid}`);
+  return result.stdout;
+}
+
+// Whether a three-way merge of the branch would still change the file on the base.
+// Counting lines cannot tell where a line is, so a guard that the branch added to one function and
+// the base added to another looks landed until the two versions are merged.
+// Returns null when the merge leaves the base file as it is, or the reason why it does not.
+// In a conflict, both sides changed the same place. The branch's side is then on the base only when
+// the base's side of that conflict has every line that the branch added there.
+// Text is handled as latin1, which keeps every byte, so bytes that are not UTF-8 never look equal.
+function leftToMerge({ mergeBaseOid, baseOid, refOid, added }) {
+  const dir = mkdtempSync(join(tmpdir(), 'branch-deletion-merge-'));
+  let merged;
+  const base = readBlob(baseOid);
+  try {
+    writeFileSync(join(dir, 'base'), base);
+    writeFileSync(join(dir, 'merge-base'), readBlob(mergeBaseOid));
+    writeFileSync(join(dir, 'branch'), readBlob(refOid));
+    merged = runGit(
+      [
+        '-c',
+        'merge.conflictStyle=merge',
+        'merge-file',
+        '--quiet',
+        '-p',
+        `--marker-size=${MARKER_SIZE}`,
+        'base',
+        'merge-base',
+        'branch',
+      ],
+      { cwd: dir, encoding: 'buffer' },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  // git merge-file exits with the number of conflicts, up to 127, and above that on an error.
+  if (merged.status === null || merged.status > 127)
+    return 'the file could not be merged three ways, so its place on the base is not proven';
+
+  const addedLines = new Set(added);
+  const count = (lines) => {
+    const counts = new Map();
+    for (const line of lines) counts.set(line, (counts.get(line) ?? 0) + 1);
+    return counts;
+  };
+  const kept = [];
+  let side = null;
+  let ours = [];
+  let theirs = [];
+  for (const line of merged.stdout.toString('latin1').split('\n')) {
+    const text = line.replace(/\r$/, '');
+    if (side === null && text === `${'<'.repeat(MARKER_SIZE)} base`) {
+      side = 'ours';
+      ours = [];
+      theirs = [];
+    } else if (side === 'ours' && text === '='.repeat(MARKER_SIZE)) {
+      side = 'theirs';
+    } else if (
+      side === 'theirs' &&
+      text === `${'>'.repeat(MARKER_SIZE)} branch`
+    ) {
+      side = null;
+      const onBase = count(ours);
+      for (const [entry, times] of count(theirs)) {
+        const isAdded = addedLines.has(
+          Buffer.from(entry, 'latin1').toString('utf8'),
+        );
+        if (isAdded && times > (onBase.get(entry) ?? 0))
+          return 'the base changed the same place and lacks a line that the branch added there';
+      }
+    } else if (side === 'theirs') {
+      theirs.push(text);
+    } else {
+      if (side === 'ours') ours.push(text);
+      kept.push(line);
+    }
+  }
+  const withoutLastNewline = (text) => text.replace(/\n$/, '');
+  return withoutLastNewline(kept.join('\n')) ===
+    withoutLastNewline(base.toString('latin1'))
+    ? null
+    : 'the base has those lines in another place, and merging the branch would still change the file';
 }
 
 function findRename(commit, oldPath) {
@@ -605,23 +729,32 @@ function analyzePresent(ctx, change) {
   );
   // When the base file still equals its merge-base version, none of the
   // branch's edits to it reached the base, whatever the line check says.
+  // The merge below always reports such a file, because it would add those edits.
   const baseUnchanged = Boolean(
     baseEntry && mergeBaseEntry && baseEntry.oid === mergeBaseEntry.oid,
   );
 
+  let notMerged = null;
   if (
     baseEntry &&
-    !baseUnchanged &&
     missingAddedLines.length === 0 &&
     removedLinesOnBase.length === 0 &&
     !item.modeChange
   ) {
-    return {
-      ...item,
-      kind: 'lines-landed',
-      result: 'fact',
-      summary: `every line the branch added is on the base${where} at least as many times, and no line it removed remains`,
-    };
+    notMerged = leftToMerge({
+      mergeBaseOid: mergeBaseEntry?.oid ?? null,
+      baseOid: baseEntry.oid,
+      refOid: refEntry.oid,
+      added,
+    });
+    if (!notMerged) {
+      return {
+        ...item,
+        kind: 'lines-landed',
+        result: 'fact',
+        summary: `every line the branch added is on the base${where} at least as many times, no line it removed remains, and merging the branch would not change the file`,
+      };
+    }
   }
   const parts = [];
   if (!baseEntry) parts.push('the base does not have this file');
@@ -630,6 +763,9 @@ function analyzePresent(ctx, change) {
     parts.push(
       `the base file${where} is unchanged since the merge base, so the branch's edits are not on the base`,
     );
+  } else if (notMerged) {
+    item.mergeWouldChange = true;
+    parts.push(`the base${where} has every added line, but ${notMerged}`);
   }
   if (missingAddedLines.length > 0)
     parts.push(
@@ -967,11 +1103,7 @@ function readLocalChecks(ctx) {
     upstream: null,
     deletePrediction: null,
   };
-  const current =
-    git(['symbolic-ref', '--quiet', '--short', 'HEAD'], {
-      allowFail: true,
-    })?.trim() ?? null;
-  checks.currentBranch = Boolean(name) && current === name;
+  checks.currentBranch = Boolean(name) && currentBranchName() === name;
 
   if (name) {
     const porcelain = git(['worktree', 'list', '--porcelain']);
@@ -979,6 +1111,11 @@ function readLocalChecks(ctx) {
       const path = /^worktree (.+)$/m.exec(block)?.[1];
       const branch = /^branch (.+)$/m.exec(block)?.[1];
       if (!path || branch !== `refs/heads/${name}`) continue;
+      // A folder that was deleted or moved has no status to read.
+      if (!existsSync(path)) {
+        checks.worktrees.push({ path, dirty: null, missing: true });
+        continue;
+      }
       const status = git(['status', '--porcelain'], {
         allowFail: true,
         cwd: path,
@@ -986,6 +1123,7 @@ function readLocalChecks(ctx) {
       checks.worktrees.push({
         path,
         dirty: status === null ? null : status.trim() !== '',
+        missing: false,
       });
     }
 
@@ -1050,10 +1188,11 @@ function readLocalChecks(ctx) {
   }
 
   const containing = git([
-    'branch',
+    'for-each-ref',
     '--contains',
     ctx.ref.sha,
-    '--format=%(refname:short)',
+    '--format=%(refname:lstrip=2)',
+    'refs/heads',
   ]);
   checks.containingBranches = containing
     .split('\n')
@@ -1067,6 +1206,10 @@ function localLeads(checks) {
     if (wt.dirty)
       leads.push(
         `the worktree at ${wt.path} has the branch checked out with uncommitted changes`,
+      );
+    else if (wt.missing)
+      leads.push(
+        `the worktree at ${wt.path} has the branch checked out, but its folder is missing, so uncommitted changes there cannot be read`,
       );
     else if (wt.dirty === null)
       leads.push(`could not read the status of the worktree at ${wt.path}`);
@@ -1100,12 +1243,10 @@ function run(args) {
 
   let branchRef = args.branch;
   if (!branchRef) {
-    branchRef = git(['symbolic-ref', '--quiet', '--short', 'HEAD'], {
-      allowFail: true,
-    })?.trim();
+    branchRef = currentBranchName();
     if (!branchRef) throw new UsageError('HEAD is detached; pass --branch');
   }
-  const refSha = resolveCommit(branchRef);
+  const refSha = resolveRef(branchRef);
   if (!refSha) throw new UsageError(`unknown branch or commit: ${branchRef}`);
   const ref = {
     ref: branchRef,
@@ -1348,9 +1489,13 @@ function printReport(report) {
       'ℹ️ The branch is the current branch; switch away before deleting it.',
     );
   for (const wt of local.worktrees) {
-    const state = wt.dirty ? 'with uncommitted changes' : 'clean';
+    let state = wt.dirty ? 'with uncommitted changes' : 'clean';
+    if (wt.missing)
+      state =
+        'folder missing; git branch -d refuses until git worktree prune removes the entry';
+    else if (wt.dirty === null) state = 'status could not be read';
     console.log(
-      `${wt.dirty ? '⚠️' : 'ℹ️'} Checked out in the worktree at ${wt.path} (${state}).`,
+      `${wt.dirty === false ? 'ℹ️' : '⚠️'} Checked out in the worktree at ${wt.path} (${state}).`,
     );
   }
   for (const stash of local.stashes)
@@ -1415,7 +1560,8 @@ function main() {
   }
   if (args.json) console.log(JSON.stringify(report, null, 2));
   else printReport(report);
-  process.exit(report.result === 'accounted' ? 0 : 1);
+  // Not process.exit(), which would drop the part of a piped report that is not written yet.
+  process.exitCode = report.result === 'accounted' ? 0 : 1;
 }
 
 main();
