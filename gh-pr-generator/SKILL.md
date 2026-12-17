@@ -39,7 +39,8 @@ Resolve these once per run, before you draft anything.
 
   `<remote>` is the git remote of the repository that the pull request targets.
   It is usually `origin`, or the remote of the parent repository, often `upstream`, when the branch lives in a fork.
-  Run `git remote -v` when it is unclear.
+  `<push-remote>` is the git remote that receives the branch: `origin` in most clones, and the remote of the fork when the branch lives in a fork.
+  Run `git remote -v` when either one is unclear.
 
 * **Pull request template.**
   Look for `.github/pull_request_template.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `docs/pull_request_template.md`, a root-level `pull_request_template.md`, or a `.github/PULL_REQUEST_TEMPLATE/` folder (match is case-insensitive).
@@ -86,9 +87,18 @@ Resolve these once per run, before you draft anything.
    When a check changed tracked files, those changes need a commit before the push.
 6. **Push the branch if needed.**
    Push only after the checks pass, so a red branch never reaches the remote.
-   Compare the branch with its upstream using `git rev-list --left-right --count @{u}...HEAD`.
-   If the branch has no upstream or is ahead, tell the user what will be pushed and ask before running `git push`.
+   Compare the branch with its copy on the remote using `git rev-list --left-right --count <push-remote>/<branch>...HEAD`, where `<branch>` is the output of `git branch --show-current`.
+   Do not compare with `@{u}`, because the upstream of a branch made from `origin/main` can be `origin/main` itself.
+   If `<push-remote>/<branch>` does not exist or the branch is ahead of it, tell the user what will be pushed, and to which remote and branch, and ask before you run:
+
+   ```bash
+   git push -u <push-remote> HEAD:refs/heads/<branch>
+   ```
+
+   Never run `git push` without the remote and the destination branch.
+   With `push.default` set to `upstream`, it pushes to the upstream, which can be `main`.
    Any commit the checks caused goes out with this push.
+
 7. **Confirm scope and collect notes.**
    Show the commits, the changed files, and any derived page URLs.
    In the same prompt, ask for the pull request title, any open questions, and anything the diff cannot reveal, such as the reason related work is out of scope.
@@ -100,8 +110,8 @@ Resolve these once per run, before you draft anything.
    Show the full title and body.
    Revise on request, and confirm again before opening.
 10. **Open the pull request.**
-    First rerun the upstream comparison from step 6.
-    If a commit landed after that push, push again the same way, so the pull request never opens against a stale remote branch.
+    First rerun the comparison from step 6.
+    If a commit landed after that push, push again with the same command, so the pull request never opens against a stale remote branch.
     Write the body to a temporary file and run `gh pr create --title "<title>" --body-file <file> --base <base>`.
     Never pass a long body through `--body` on the command line.
 11. **Report the result.**
@@ -116,8 +126,9 @@ Resolve these once per run, before you draft anything.
    Use the branch's single commit title when there is exactly one commit and it fits the title style; otherwise summarize the commits in the title style.
 3. **Still run the pre-flight checks, before any push.**
    Stop and report if any check fails; do not push or open a pull request on a red branch.
-4. **Push without asking** once the checks pass, when the branch is ahead of or missing its upstream, so the push carries any commit that the checks caused.
-   If a commit lands after that push, push again before you open the pull request.
+4. **Push without asking** once the checks pass, when the comparison in step 6 of the default workflow shows that the branch is missing on the remote or ahead of it, so the push carries any commit that the checks caused.
+   Use the same command, `git push -u <push-remote> HEAD:refs/heads/<branch>`, and stop when `<branch>` is the base branch, because no one confirms the destination here.
+   If a commit lands after that push, push again with it before you open the pull request.
 5. **Skip the draft confirmation** and open the pull request directly.
 6. **Leave a placeholder** in the form `<!-- TODO: confirm -->` wherever a required section needs a human answer that the diff cannot supply, and list every placeholder in the final report.
 
