@@ -62,21 +62,24 @@ An upstream with another name is usually the branch this one started from, such 
 Pushing to that upstream would put the branch's commits on that other branch, so the script publishes the branch under its own name with `-u` instead, and does not fetch that upstream.
 An upstream that no longer exists on the remote, for example after its pull request merged and the branch was deleted, counts as no upstream, so the sync still runs.
 
-| Situation after the run                                             | Next command                                                                                                           |
-| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| This run safely rewrote history with a rebase                       | `git push --force-with-lease=refs/heads/my-feature-branch:OID origin HEAD:refs/heads/my-feature-branch`                |
-| Upstream commits are missing without a proven rewrite by this run   | Inspect the displayed commit range and integrate upstream work                                                         |
-| The branch is ahead of its upstream and has not diverged            | `git push origin HEAD:refs/heads/my-feature-branch`                                                                    |
-| The branch has no upstream yet, or its upstream was deleted         | `git push -u origin my-feature-branch`                                                                                 |
-| The branch tracks a branch with another name, such as `origin/main` | `git push -u origin my-feature-branch`                                                                                 |
-| The branch already matches its upstream                             | None, there is nothing to push                                                                                         |
-| The rebase stopped on conflicts                                     | `git add` the resolved files, then `git rebase --continue`                                                             |
-| The merge stopped on conflicts                                      | `git add` the resolved files, then `git commit`                                                                        |
-| Refused because the working tree is dirty                           | `git stash push --include-untracked -m "wip"`, the rerun, and `git stash pop`, chained with `&&`                       |
-| Refused because `main` is checked out                               | `git switch my-feature-branch`, then rerun the script                                                                  |
-| Refused to rebase because the branch has merge commits              | The same command with `--strategy merge`                                                                               |
-| Refused because a rebase or merge is already in progress            | `git rebase --continue` or `git commit` after the conflicts are staged, or `git rebase --abort` or `git merge --abort` |
-| `--verify` reported the branch behind                               | Rerun the same command without `--verify`                                                                              |
+| Situation after the run                                             | Next command                                                                                                                                   |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| This run safely rewrote history with a rebase                       | `git push --force-with-lease=refs/heads/my-feature-branch:OID origin HEAD:refs/heads/my-feature-branch`                                        |
+| Upstream commits are missing without a proven rewrite by this run   | Inspect the displayed commit range and integrate upstream work                                                                                 |
+| The branch is ahead of its upstream and has not diverged            | `git push origin HEAD:refs/heads/my-feature-branch`                                                                                            |
+| The branch has no upstream yet, or its upstream was deleted         | `git push -u origin my-feature-branch`                                                                                                         |
+| The branch tracks a branch with another name, such as `origin/main` | `git push -u origin my-feature-branch`                                                                                                         |
+| The branch already matches its upstream                             | None, there is nothing to push                                                                                                                 |
+| The rebase stopped on conflicts                                     | `git add` the resolved files, then `git rebase --continue`                                                                                     |
+| The merge stopped on conflicts                                      | `git add` the resolved files, then `git commit`                                                                                                |
+| Refused because the working tree is dirty                           | `git stash push --include-untracked` with a unique message, the rerun, and a `git stash pop` of the entry with that message, chained with `&&` |
+| Refused because `main` is checked out                               | `git switch my-feature-branch`, then rerun the script                                                                                          |
+| Refused to rebase because the branch has merge commits              | The same command with `--strategy merge`                                                                                                       |
+| Refused because a rebase or merge is already in progress            | `git rebase --continue` or `git commit` after the conflicts are staged, or `git rebase --abort` or `git merge --abort`                         |
+| `--verify` reported the branch behind                               | Rerun the same command without `--verify`                                                                                                      |
+
+All worktrees of a repository share one stash list, so another session can add an entry while the sync runs.
+Use the printed stash commands as they are, and never replace the pop with a bare `git stash pop`, which takes whichever entry is on top.
 
 The explicit lease uses the upstream object ID captured before this run's rebase.
 A later upstream update causes the push to fail, even if a background fetch has refreshed the tracking ref.
@@ -98,6 +101,7 @@ The report includes the branch name, the base ref, the working tree state, the a
 
 * The recommendation is one of `up to date`, `sync recommended (rebase)`, or `sync recommended (merge)`, and it notes `resolve conflicts manually` when the conflict preview is `likely`.
 * The `--strategy` flag selects which strategy the recommendation names; it defaults to `rebase`.
+  When the branch is behind and has merge commits that the base does not have, the recommendation and the next command name `merge`, because the script refuses to rebase such a branch.
 * The conflict preview uses `git merge-tree` and needs git 2.38 or newer.
   On older git it reports `unknown`.
 * Verify exits `0` once the assessment completes, whatever it recommends, so the exit code does not signal whether a sync is needed.
@@ -129,6 +133,7 @@ The script prints these same steps in its `👉 Next command` block, so relay th
   Note that `--allow-dirty` pairs best with `merge`, because `git rebase` still refuses to run with unstaged changes even after the script's own clean-tree check is bypassed.
   The dirty-tree refusal does not apply to `--verify`, which never changes the working tree.
 * Fetch `origin/main` before changing history.
+  The script updates that remote-tracking ref by name, so this also works in a clone that tracks only some branches.
 * Prefer `origin/main` over a stale local `main`.
 * Show the exact git commands before execution so the user can see the plan.
 * Use `--verify` when the user asks only to check the branch.
@@ -151,5 +156,6 @@ The helper script:
 * refuses to rebase, before the rebase starts, when `git rev-list --merges origin/main..HEAD` lists a merge commit, and names the rerun with `--strategy merge`
 * rejects a flag that takes a value when the value is missing or starts with `-`, so `--remote --verify` exits `2`
 * exits immediately on the first git failure and leaves the repository in git's native conflict state for manual resolution
+* stops with the git error when `--verify` cannot count the commits, for example on a branch without commits, instead of reporting it as up to date
 * with `--verify`, fetches the base branch and then reports the ahead and behind counts, a `git merge-tree` conflict preview, and a recommendation, without rebasing, merging, or changing the branch or working tree
 * ends every run - success, conflict, or refusal - with a `👉 Next command` block, choosing the push destination from the tracking configuration, never advising a push onto the base branch or any other branch with a different name, and limiting force-push advice to a proven rewrite by this run
