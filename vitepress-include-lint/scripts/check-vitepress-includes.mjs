@@ -2,18 +2,23 @@
 // check-vitepress-includes.mjs notes
 // General notes:
 // * Purpose: Validate VitePress `@include:` directives in Markdown files for strict comment formatting and resolvable target paths.
-// * The script began as a port of an earlier Python checker, so the py* helpers below keep that checker's whitespace, line-splitting, path-resolution, and finding-order behavior.
+// * The script began as a port of an earlier Python checker, so the py* helpers below keep that checker's file-path and finding-order behavior.
 // * A directory argument is scanned recursively for names ending in `.md`: hidden files and hidden folders are included, the match is case-sensitive, and directory symlinks are not followed.
+//   Folders named `node_modules` and `dist` are skipped, as VitePress skips them when it looks for pages.
 // * A file argument is accepted when its suffix is `.md` in any letter case.
-// * A directive is found anywhere in a line, as VitePress finds it, including after other text or inside a list item.
+// * A directive is found anywhere in the text with the pattern of VitePress itself, including after other text, inside a list item, or spread over several lines.
+//   A directive on several lines gets an INCLUDE_MALFORMED error, because it is hard to search for, and its target is still checked.
 //   Only a comment that starts with `<!--`, optional whitespace, and `@include:` is a directive, as in VitePress, so an
 //   ordinary comment that mentions `@include:` later is ignored.
-// * The fence state toggles on any line whose first non-whitespace characters are ``` or ~~~.
+// * A fence is a run of 3 or more backticks or tildes at the start of a line, after any indent and list or quote markers.
+//   It ends at a run of the same character that is at least as long, with nothing after it, so a shorter fence inside it does not end it, and a line such as ```js``` is not a fence.
 //   VitePress expands a directive inside a fenced code block too, so a fenced directive gets an INCLUDE_IN_FENCE warning instead of the formatting checks, and its target is still checked.
 // * Include paths resolve the way VitePress resolves them:
 //   * A path that starts with `@` (or `@/`) resolves against `--src-dir`, the VitePress source root.
 //   * Every other path, including one that starts with `/`, resolves against the folder of the source file.
+//   * A `..` removes the name before it as text, even when that name is a symbolic link.
 // * A `#region` suffix and a `{start,end}` line-range suffix are ignored when checking that the target file exists.
+//   As in VitePress 2, a region is a `#` with at least one character after it, so a path that only ends with `#` is reported as missing.
 // Usage:
 //   node <skill-dir>/scripts/check-vitepress-includes.mjs
 //   node <skill-dir>/scripts/check-vitepress-includes.mjs --src-dir docs
@@ -29,6 +34,10 @@
 // * A single success or warning line when there is nothing to report.
 // * Exit codes: 0 = no errors (warnings allowed), 1 = at least one error or an unreadable file, 2 = invalid arguments, including an explicit --src-dir or --paths value that does not exist.
 // Version history:
+// * v2.3 - 2026-12-17 - Find directives with the VitePress pattern on the whole text, so a directive on several lines is checked.
+//   Track the character and the length of a fence, so a nested or inline fence no longer hides the formatting errors after it.
+//   Join include paths as text, as VitePress does, instead of following a symbolic link before `..`, and skip `node_modules` and `dist` folders.
+//   Set the exit code instead of calling process.exit(), so piped output is never cut off.
 // * v2.2 - 2026-12-08 - Check only comments that start with `<!--`, optional whitespace, and `@include:`, so an ordinary comment that mentions `@include:` is no longer reported.
 // * v2.1 - 2026-12-08 - Find a directive anywhere in a line, as VitePress does, so an inline or list-item directive is checked.
 //   Report a directive inside a fenced code block as an INCLUDE_IN_FENCE warning and check its target, because VitePress expands it too.
@@ -39,30 +48,24 @@
 // * v1.0 - 2026-08-21 - Initial release, replacing an earlier Python checker with a behavior-faithful Node.js port.
 
 import { readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
-import { basename, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
-// The character class that Python's `str.isspace()` treats as whitespace.
-// It drives the ports of `lstrip()`, `strip()`, and the `\s` groups in the directive pattern.
-// U+FEFF is deliberately absent, because Python does not count a byte order mark as whitespace.
-const PY_SPACE =
-  '\\t\\n\\v\\f\\r\\x1c-\\x1f \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000';
-
-const PY_LSTRIP_RE = new RegExp(`^[${PY_SPACE}]+`);
-const PY_RSTRIP_RE = new RegExp(`[${PY_SPACE}]+$`);
-
-// The line boundaries that Python's `str.splitlines()` recognizes.
-// This is a smaller set than PY_SPACE, so a character such as U+001F splits nothing but still strips.
-const PY_LINE_BOUNDARY_RE = /\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/;
-
-const DIRECTIVE_RE = new RegExp(
-  `^<!--(?<spaceAfterOpen>[${PY_SPACE}]*)@include:(?<path>.*?)(?<spaceBeforeClose>[${PY_SPACE}]*)-->$`,
-);
-
-// VitePress expands only a comment that starts with `<!--`, optional whitespace, and `@include:`.
+// The start of a directive: VitePress expands only a comment that starts with `<!--`, optional whitespace, and `@include:`.
 // An ordinary comment that mentions `@include:` later is not a directive.
-const DIRECTIVE_START_RE = new RegExp(`^<!--[${PY_SPACE}]*@include:`);
+const DIRECTIVE_START_RE = /<!--\s*@include:/g;
 
-const FENCE_RE = /^(```|~~~)/;
+// The pattern that VitePress replaces, /<!--\s*@include:\s*(.*?)\s*-->/, with its spaces captured.
+// `\s` can match line breaks, so a directive may span several lines, but its path cannot.
+const DIRECTIVE_RE =
+  /<!--(?<spaceAfterOpen>\s*)@include:\s*(?<path>.*?)(?<spaceBeforeClose>\s*)-->/y;
+
+const LINE_BREAK_RE = /\r\n|\n|\r/g;
+
+// A line that opens a fence: indent, list and quote markers, a run of 3 or more backticks or tildes, and the info string.
+// The info string of a backtick fence cannot hold a backtick.
+const FENCE_OPEN_RE =
+  /^\s*(?:(?:[*+-]|\d{1,9}[.)])\s+|>\s*)*(`{3,}(?=[^`]*$)|~{3,})/;
+const FENCE_CLOSE_RE = /^[\s>]*(`{3,}|~{3,})\s*$/;
 
 // A symlink chain longer than this is treated as unresolvable rather than followed forever.
 const MAX_SYMLINK_HOPS = 40;
@@ -71,6 +74,10 @@ const DEFAULT_SRC_DIR = 'contents';
 
 // VitePress strips a trailing `{start,end}` line range and a `#region` from an include path before it reads the file.
 const LINE_RANGE_RE = /\{(\d*),(\d*)\}$/;
+const REGION_RE = /#([^\s{]+)$/;
+
+// VitePress never reads pages from these folders.
+const SKIPPED_FOLDERS = new Set(['node_modules', 'dist']);
 
 // Raised when a Markdown file cannot be read, which surfaces as exit code 1.
 class ReadError extends Error {}
@@ -86,6 +93,8 @@ function printUsage() {
       '  --src-dir <dir>    VitePress source root, used for @ include paths. (default: contents)',
       '  --paths <path...>  Markdown file(s) or directories to scan. (default: the --src-dir folder)',
       '  -h, --help         Show this help and exit.',
+      '',
+      'node_modules and dist folders are skipped, as VitePress skips them.',
       '',
       'Output:',
       '  One line per finding, formatted as file:line:column [CODE] message.',
@@ -151,24 +160,6 @@ function parseArgs(argv) {
     explicitPaths: args.paths !== null,
     explicitSrcDir: args.srcDir !== null,
   };
-}
-
-// Port of Python's `str.lstrip()` with no argument.
-function pyLstrip(value) {
-  return value.replace(PY_LSTRIP_RE, '');
-}
-
-// Port of Python's `str.strip()` with no argument.
-function pyStrip(value) {
-  return value.replace(PY_LSTRIP_RE, '').replace(PY_RSTRIP_RE, '');
-}
-
-// Port of Python's `str.splitlines()`, which drops the final empty field and returns nothing for an empty string.
-function pySplitLines(text) {
-  if (text === '') return [];
-  const lines = text.split(PY_LINE_BOUNDARY_RE);
-  if (lines[lines.length - 1] === '') lines.pop();
-  return lines;
 }
 
 // Port of Python's `PurePath.suffix`, which reports no suffix for a name such as `.md` or `trailing.`.
@@ -237,7 +228,7 @@ function isDirectory(path) {
 }
 
 // Port of `Path.rglob("*.md")`.
-// Every entry whose name ends in `.md` is collected, including a directory, and recursion stops at a symlinked directory.
+// Every entry whose name ends in `.md` is collected, including a directory, and recursion stops at a symlinked or skipped directory.
 function collectMarkdownUnder(directory, found) {
   let entries;
   try {
@@ -249,7 +240,8 @@ function collectMarkdownUnder(directory, found) {
   for (const entry of entries) {
     const path = join(directory, entry.name);
     if (entry.name.endsWith('.md')) found.push(path);
-    if (entry.isDirectory()) collectMarkdownUnder(path, found);
+    if (entry.isDirectory() && !SKIPPED_FOLDERS.has(entry.name))
+      collectMarkdownUnder(path, found);
   }
 }
 
@@ -306,24 +298,30 @@ function iterMarkdownFiles(inputPaths) {
   return files.sort(comparePaths);
 }
 
-// Join two POSIX path strings without collapsing `.` or `..`, so pyResolve still sees a symlink before a following `..`.
-function joinRaw(base, relative) {
-  const right = relative.replace(/^\/+/, '');
-  if (base === '/') return `/${right}`;
-  const left = base.replace(/\/+$/, '');
-  return `${left}/${right}`;
+// Resolve an include path the way VitePress does: `@` and `@/` against the source root, and anything else against the source file's folder.
+// VitePress joins a path that starts with `/` to the source file's folder too, and it joins paths as text, so `..` never follows a symbolic link.
+function resolveTarget(sourceFile, includePath, srcDir) {
+  return includePath.startsWith('@')
+    ? join(srcDir, includePath.slice(includePath[1] === '/' ? 2 : 1))
+    : join(dirname(sourceFile), includePath);
 }
 
-// Resolve an include path the way VitePress does: `@` and `@/` against the source root, and anything else against the source file's folder.
-// VitePress joins a path that starts with `/` to the source file's folder too, and joinRaw drops the leading slash to match.
-function resolveTarget(sourceFile, includePath, srcDir) {
-  if (includePath.startsWith('@')) {
-    const rest = includePath.slice(includePath[1] === '/' ? 2 : 1);
-    return pyResolve(joinRaw(srcDir, rest));
-  }
-  const sourceDirectory =
-    sourceFile.slice(0, sourceFile.lastIndexOf('/')) || '/';
-  return pyResolve(joinRaw(sourceDirectory, includePath));
+// Split the text into lines, with the offset where each one starts and whether it starts inside a fenced code block.
+function readLines(contents) {
+  const lines = [];
+  let start = 0;
+  let fence = null;
+  const add = (end, next) => {
+    const text = contents.slice(start, end);
+    lines.push({ start, text, fenced: fence !== null });
+    if (fence === null) fence = FENCE_OPEN_RE.exec(text)?.[1] ?? null;
+    else if (FENCE_CLOSE_RE.exec(text)?.[1].startsWith(fence)) fence = null;
+    start = next;
+  };
+  for (const match of contents.matchAll(LINE_BREAK_RE))
+    add(match.index, match.index + match[0].length);
+  add(contents.length, contents.length);
+  return lines;
 }
 
 function collectFindings(filePath, srcDir) {
@@ -339,38 +337,16 @@ function collectFindings(filePath, srcDir) {
     findings.push({ filePath, line, column, code, message, severity });
   };
 
-  // Check one directive comment; trailing is the rest of the line after '-->', or null when the comment is not closed.
+  // Check one directive; match is null when VitePress does not find the end of the comment, and trailing is the rest of the line after '-->'.
   // A fenced directive skips the formatting checks: it gets one warning, because VitePress expands it anyway, and its target is still checked, because VitePress 2 fails the build on a missing target.
-  const checkDirective = (lineNumber, column, comment, trailing, fenced) => {
-    if (trailing === null) {
+  const checkDirective = (lineNumber, column, match, trailing, fenced) => {
+    if (match === null) {
       if (!fenced) {
         record(
           lineNumber,
           column,
           'INCLUDE_UNTERMINATED',
           "Include directive comment is missing closing '-->'.",
-        );
-      }
-      return;
-    }
-
-    if (!fenced && pyStrip(trailing)) {
-      record(
-        lineNumber,
-        column,
-        'INCLUDE_TRAILING_TEXT',
-        'Include directive must be a standalone comment line.',
-      );
-    }
-
-    const match = DIRECTIVE_RE.exec(comment);
-    if (match === null) {
-      if (!fenced) {
-        record(
-          lineNumber,
-          column,
-          'INCLUDE_MALFORMED',
-          "Include directive does not match '<!--@include: path-->'.",
         );
       }
       return;
@@ -385,26 +361,44 @@ function collectFindings(filePath, srcDir) {
         'warning',
       );
     } else {
-      if (match.groups.spaceAfterOpen) {
+      if (trailing.trim()) {
         record(
           lineNumber,
           column,
-          'INCLUDE_SPACE_AFTER_OPEN',
-          "Do not put spaces between '<!--' and '@include:'.",
+          'INCLUDE_TRAILING_TEXT',
+          'Include directive must be a standalone comment line.',
         );
       }
 
-      if (match.groups.spaceBeforeClose) {
+      if (/[\r\n]/.test(match[0])) {
         record(
           lineNumber,
           column,
-          'INCLUDE_SPACE_BEFORE_CLOSE',
-          "Do not put spaces between include path and '-->'.",
+          'INCLUDE_MALFORMED',
+          "Include directive must be on one line, as '<!--@include: path-->'.",
         );
+      } else {
+        if (match.groups.spaceAfterOpen) {
+          record(
+            lineNumber,
+            column,
+            'INCLUDE_SPACE_AFTER_OPEN',
+            "Do not put spaces between '<!--' and '@include:'.",
+          );
+        }
+
+        if (match.groups.spaceBeforeClose) {
+          record(
+            lineNumber,
+            column,
+            'INCLUDE_SPACE_BEFORE_CLOSE',
+            "Do not put spaces between include path and '-->'.",
+          );
+        }
       }
     }
 
-    const includeValue = pyStrip(match.groups.path);
+    const includeValue = match.groups.path;
     if (!includeValue) {
       if (!fenced) {
         record(
@@ -417,11 +411,9 @@ function collectFindings(filePath, srcDir) {
       return;
     }
 
-    const range = includeValue.match(LINE_RANGE_RE);
-    const withoutRange = range
-      ? includeValue.slice(0, -range[0].length)
-      : includeValue;
-    const includePath = withoutRange.split('#')[0];
+    const includePath = includeValue
+      .replace(LINE_RANGE_RE, '')
+      .replace(REGION_RE, '');
     if (!includePath || includePath === '@' || includePath === '@/') {
       if (!fenced) {
         record(
@@ -445,38 +437,27 @@ function collectFindings(filePath, srcDir) {
     }
   };
 
-  let insideFence = false;
-  const lines = pySplitLines(contents);
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const lineNumber = index + 1;
-    const line = lines[index];
-
-    if (FENCE_RE.test(pyLstrip(line))) {
-      insideFence = !insideFence;
-      continue;
-    }
-
-    // VitePress finds a directive anywhere in the raw source, so scan every comment in the line, not only one that starts it.
-    let searchFrom = 0;
-    while (searchFrom < line.length) {
-      const openIndex = line.indexOf('<!--', searchFrom);
-      if (openIndex < 0) break;
-      const endIndex = line.indexOf('-->', openIndex + 4);
-      const comment =
-        endIndex < 0
-          ? line.slice(openIndex)
-          : line.slice(openIndex, endIndex + 3);
-      searchFrom = endIndex < 0 ? line.length : endIndex + 3;
-      if (!DIRECTIVE_START_RE.test(comment)) continue;
-      checkDirective(
-        lineNumber,
-        openIndex + 1,
-        comment,
-        endIndex < 0 ? null : line.slice(endIndex + 3),
-        insideFence,
-      );
-    }
+  // VitePress finds a directive anywhere in the raw source, so search the whole text, not only the start of each line.
+  const lines = readLines(contents);
+  let index = 0;
+  let searchedTo = 0;
+  for (const { index: offset } of contents.matchAll(DIRECTIVE_START_RE)) {
+    if (offset < searchedTo) continue;
+    while (index + 1 < lines.length && lines[index + 1].start <= offset)
+      index += 1;
+    DIRECTIVE_RE.lastIndex = offset;
+    const match = DIRECTIVE_RE.exec(contents);
+    if (match) searchedTo = offset + match[0].length;
+    const trailing = match
+      ? contents.slice(searchedTo).split(LINE_BREAK_RE, 1)[0]
+      : '';
+    checkDirective(
+      index + 1,
+      offset - lines[index].start + 1,
+      match,
+      trailing,
+      lines[index].fenced,
+    );
   }
 
   return findings;
@@ -493,7 +474,7 @@ function main() {
         usageError(`--paths value does not exist: ${path}`);
     }
   }
-  const srcDir = pyResolve(args.srcDir);
+  const srcDir = resolve(args.srcDir);
   const files = iterMarkdownFiles(args.paths);
 
   if (files.length === 0) {
@@ -543,4 +524,5 @@ function main() {
   return errors.length > 0 ? 1 : 0;
 }
 
-process.exit(main());
+// Set the exit code instead of calling process.exit(), which would cut off output that a pipe has not read yet.
+process.exitCode = main();

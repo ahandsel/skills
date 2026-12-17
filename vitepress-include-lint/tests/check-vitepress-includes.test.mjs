@@ -7,13 +7,21 @@
 // Output:
 // * Node.js test results; nonzero when a behavior check fails.
 // Version history:
+// * v1.3 - 2026-12-17 - Cover directives on several lines, fence length and character, paths through symbolic links, skipped folders, and large piped output.
+//   Cover also an unreadable file, the letter case of `.md`, and symlinked folders, which no test covered.
 // * v1.2 - 2026-12-08 - Cover an ordinary comment that mentions `@include:` after other text.
 // * v1.1 - 2026-12-08 - Cover inline, list-item, and fenced directives, and an explicit --paths or --src-dir value that does not exist, and fix the documented run command.
 // * v1.0 - 2026-12-02 - Initial release.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -252,4 +260,131 @@ test('an ordinary comment that mentions @include: later is not a directive', (t)
   assert.equal(result.status, 0, result.stdout);
   assert.deepEqual(codes(result.stdout), []);
   assert.match(result.stdout, /✅ Checked 2 markdown file/);
+});
+
+// `\s*` in the VitePress pattern matches line breaks, so VitePress expands these directives.
+test('a directive on several lines is reported, and its target is checked', (t) => {
+  const root = makeDocs(t, {
+    'contents/parts/note.md': 'Shared note.\n',
+    'contents/page.md': [
+      '# Page',
+      '<!--',
+      '  @include: ./missing.md',
+      '-->',
+      '<!--@include:',
+      './parts/note.md-->',
+      '<!--@include: ./gone.md-->',
+      '',
+    ].join('\n'),
+  });
+  const result = run(root);
+  assert.equal(result.status, 1);
+  assert.deepEqual(codes(result.stdout), [
+    'INCLUDE_MALFORMED',
+    'INCLUDE_PATH_NOT_FOUND',
+    'INCLUDE_MALFORMED',
+    'INCLUDE_PATH_NOT_FOUND',
+  ]);
+  assert.match(result.stdout, /page\.md:2:1 .*missing\.md/);
+  assert.match(result.stdout, /page\.md:5:1 \[INCLUDE_MALFORMED\]/);
+  assert.match(result.stdout, /page\.md:7:1 .*gone\.md/);
+});
+
+test('line numbers are correct with CRLF line endings', (t) => {
+  const root = makeDocs(t, {
+    'contents/page.md':
+      '# Page\r\n\r\n<!--\r\n@include: ./a.md -->\r\nx <!--@include: ./b.md-->\r\n',
+  });
+  const result = run(root);
+  assert.match(result.stdout, /page\.md:3:1 \[INCLUDE_PATH_NOT_FOUND\].*a\.md/);
+  assert.match(result.stdout, /page\.md:5:3 \[INCLUDE_PATH_NOT_FOUND\].*b\.md/);
+});
+
+test('a nested fence, an inline fence, or another fence character does not change the fence state', (t) => {
+  const bad = '<!-- @include: ./parts/note.md-->';
+  for (const [lines, expected] of [
+    // Inside a longer fence, a shorter one is content.
+    [
+      ['````md', '```md', bad, '```', bad, '````'],
+      ['INCLUDE_IN_FENCE', 'INCLUDE_IN_FENCE'],
+    ],
+    [['````md', '```', '````', bad], ['INCLUDE_SPACE_AFTER_OPEN']],
+    [['```js``` is inline code', bad], ['INCLUDE_SPACE_AFTER_OPEN']],
+    [['```md', '~~~', '```', bad], ['INCLUDE_SPACE_AFTER_OPEN']],
+    [
+      ['```md', '```js', bad, '`````', bad],
+      ['INCLUDE_IN_FENCE', 'INCLUDE_SPACE_AFTER_OPEN'],
+    ],
+    [
+      ['1. ```md', `   ${bad}`, '   ```', bad],
+      ['INCLUDE_IN_FENCE', 'INCLUDE_SPACE_AFTER_OPEN'],
+    ],
+  ]) {
+    const root = makeDocs(t, {
+      'contents/parts/note.md': 'Shared note.\n',
+      'contents/page.md': `${lines.join('\n')}\n`,
+    });
+    assert.deepEqual(codes(run(root).stdout), expected, lines.join('\n'));
+  }
+});
+
+// VitePress builds the path with path.join(), which handles `..` as text.
+test('.. after a symbolic link is removed as text', (t) => {
+  const root = makeDocs(t, {
+    'elsewhere/deep/note.md': 'Linked.\n',
+    'contents/shared.md': 'Shared.\n',
+    'elsewhere/only-there.md': 'Not a sibling of the page.\n',
+    'contents/page.md': [
+      '<!--@include: ./link/note.md-->',
+      '<!--@include: ./link/../shared.md-->',
+      '<!--@include: @/link/../shared.md-->',
+      '<!--@include: ./link/../only-there.md-->',
+      '',
+    ].join('\n'),
+  });
+  symlinkSync(join(root, 'elsewhere/deep'), join(root, 'contents/link'));
+  const result = run(root);
+  assert.deepEqual(codes(result.stdout), ['INCLUDE_PATH_NOT_FOUND']);
+  assert.match(result.stdout, /page\.md:4:1 .*only-there\.md/);
+});
+
+test('node_modules, dist, and symlinked folders are not scanned', (t) => {
+  const bad = '<!--@include: ./missing.md-->\n';
+  const root = makeDocs(t, {
+    'contents/page.md': 'Text.\n',
+    'contents/node_modules/pkg/readme.md': bad,
+    'contents/guide/dist/page.md': bad,
+    'elsewhere/page.md': bad,
+  });
+  symlinkSync(join(root, 'elsewhere'), join(root, 'contents/link'));
+  symlinkSync(join(root, 'contents'), join(root, 'contents/loop'));
+  const result = run(root);
+  assert.equal(result.status, 0, result.stdout);
+  assert.match(result.stdout, /✅ Checked 1 markdown file/);
+});
+
+test('a file argument may end with .MD, and a file that cannot be read exits 1', (t) => {
+  const root = makeDocs(t, {
+    'contents/PAGE.MD': '<!--@include: ./missing.md-->\n',
+    'broken/folder.md/inside.txt': 'A folder that looks like a page.\n',
+  });
+  assert.equal(run(root, '--paths', 'contents/PAGE.MD').status, 1);
+  const broken = run(root, '--paths', 'broken');
+  assert.equal(broken.status, 1);
+  assert.match(broken.stderr, /❌ cannot read .*folder\.md/);
+});
+
+test('a slow pipe gets every finding', (t) => {
+  const root = makeDocs(t, {
+    'contents/page.md': '<!--@include: ./missing.md-->\n'.repeat(1500),
+  });
+  const full = run(root);
+  assert.equal(full.status, 1);
+  assert.ok(full.stdout.length > 2 ** 16);
+  const piped = spawnSync(
+    'sh',
+    ['-c', '"$0" "$1" | (sleep 1; cat)', process.execPath, script],
+    { cwd: root, encoding: 'utf8', maxBuffer: 2 ** 26 },
+  );
+  assert.equal(piped.stdout.length, full.stdout.length);
 });
