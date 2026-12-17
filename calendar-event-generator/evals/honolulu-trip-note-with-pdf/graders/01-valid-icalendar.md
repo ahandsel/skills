@@ -1,7 +1,8 @@
 ---
 type: llm
-focus: trace
+focus: { source: file, path: calendar/honolulu-trip.ics }
 weight: 1
 ---
 
-The result includes an .ics file that is valid iCalendar: one VCALENDAR with a VEVENT for each event, and a VTIMEZONE for every TZID it uses.
+The file is valid iCalendar: one VCALENDAR with a VEVENT for each event, and a VTIMEZONE for every TZID it uses.
+Long lines in the file are folded: a line that starts with a space continues the line before it.

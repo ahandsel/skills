@@ -2,12 +2,14 @@
 // General notes:
 // * Purpose: Fixture tests for build-ics.mjs: the iCalendar format (CRLF, folding, escaping, VTIMEZONE),
 //   timed, all-day, and cross-time-zone events, alarms, attachments, single-event files,
-//   input validation, warnings, and exit codes.
+//   several calendars in one folder, files of other programs, input validation, warnings, and exit codes.
 // Usage:
 //   node --test '<skill-dir>/tests/*.test.mjs'
 // Output:
 // * node:test results; each test writes its fixtures to a temporary folder that is removed afterward.
 // Version history:
+// * v1.1 - 2026-12-17 - Cover rejected zone names, several calendars in one folder, UIDs without a slug, all-day alarm zones, files that must not be replaced, conflicting fields, and repeated clock times; add a fixture with long lines for folding, and tests for escaping, GEO, status, and reversed dates.
+//   The old single-event fixture now has a UID, because the cleanup matches files by UID.
 // * v1.0 - 2026-12-14 - Initial release.
 
 import assert from 'node:assert/strict';
@@ -312,7 +314,7 @@ test('writes single-event files, replaces its own old ones, and keeps other file
   );
   writeFileSync(
     join(eventsDir, '2027-01-01-old.ics'),
-    'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//calendar-event-generator//build-ics.mjs v2.0//EN\r\n',
+    'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//calendar-event-generator//build-ics.mjs v2.0//EN\r\nBEGIN:VEVENT\r\nUID:split-old@calendar-event-generator\r\n',
   );
 
   const result = run([input]);
@@ -432,4 +434,320 @@ test('warns about a start time that a daylight saving change skips', () => {
   const result = run([input]);
   assert.equal(result.code, 0);
   assert.match(result.stdout, /"start" does not exist in America\/New_York/);
+});
+
+const readIcs = (dir, name) => unfold(readFileSync(join(dir, name), 'utf8'));
+
+test('a zone abbreviation or a UTC offset exits 1 in every zone field', () => {
+  const timed = { id: 'a', title: 'A', start: '2027-07-10T19:30' };
+  for (const zone of ['BST', 'EST', '+09:00', 'Asia/Tokio']) {
+    for (const data of [
+      { calendar: { timezone: zone }, events: [timed] },
+      { events: [{ ...timed, timezone: zone }] },
+      { events: [{ ...timed, timezone: 'Europe/London', endTimezone: zone }] },
+      { events: [{ ...STAY, timezone: zone }] },
+      {
+        events: [
+          { ...STAY, alarms: [{ at: '2027-02-01T09:00', timezone: zone }] },
+        ],
+      },
+    ]) {
+      const { dir, input } = fixture(data);
+      const result = run([input]);
+      const label = `${zone} in ${JSON.stringify(data)}`;
+      assert.equal(result.code, 1, label);
+      assert.match(result.stderr, /use UTC or an IANA name such as/, label);
+      assert.deepEqual(readdirSync(dir), ['trip-events.json'], label);
+    }
+  }
+  for (const zone of ['UTC', 'US/Eastern', 'America/Argentina/Ushuaia']) {
+    const { input } = fixture({ events: [{ ...timed, timezone: zone }] });
+    assert.equal(run([input]).code, 0, zone);
+  }
+});
+
+test('a second calendar in the same folder keeps the single-event files of the first', () => {
+  const { dir, input } = fixture({
+    calendar: { slug: 'trip' },
+    events: [STAY, FLIGHT],
+  });
+  assert.equal(run([input]).code, 0);
+  // "trip-2" starts with the same characters as "trip", so a prefix match would mix them up.
+  const second = join(dir, 'second-events.json');
+  writeFileSync(
+    second,
+    JSON.stringify({
+      calendar: { slug: 'trip-2' },
+      events: [{ id: 'gig', title: 'Gig', start: '2027-03-01' }],
+    }),
+  );
+  const result = run([second]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /kept 2 file\(s\) of other calendars/);
+  const all = [
+    '2027-02-05-2155-ex101-hnd-to-hnl.ics',
+    '2027-02-05-stay-hotel.ics',
+    '2027-03-01-gig.ics',
+  ];
+  assert.deepEqual(readdirSync(join(dir, 'events')).sort(), all);
+
+  // A renamed event of the first calendar still leaves no stale file.
+  writeFileSync(
+    input,
+    JSON.stringify({
+      calendar: { slug: 'trip' },
+      events: [{ ...STAY, id: 'stay-inn' }, FLIGHT],
+    }),
+  );
+  assert.match(run([input]).stdout, /replaced 2 older files, kept 1 file/);
+  assert.deepEqual(readdirSync(join(dir, 'events')).sort(), [
+    all[0],
+    '2027-02-05-stay-inn.ics',
+    all[2],
+  ]);
+});
+
+test('an event file of another calendar with the same name is not replaced', () => {
+  const { dir, input } = fixture({
+    calendar: { slug: 'one' },
+    events: [STAY],
+  });
+  assert.equal(run([input]).code, 0);
+  const second = join(dir, 'two-events.json');
+  writeFileSync(
+    second,
+    JSON.stringify({ calendar: { slug: 'two' }, events: [STAY] }),
+  );
+  const result = run([second]);
+  assert.equal(result.code, 1);
+  assert.match(
+    result.stderr,
+    /belongs to another calendar \(UID one-stay-hotel@/,
+  );
+  assert.ok(!existsSync(join(dir, 'two.ics')), 'nothing was written');
+  assert.match(
+    readIcs(join(dir, 'events'), '2027-02-05-stay-hotel.ics'),
+    /UID:one-stay-hotel@/,
+  );
+});
+
+test('without a slug, the UID starts with the output name', () => {
+  const uidOf = (name) => {
+    const { dir, input } = fixture({ events: [STAY] }, `${name}-events.json`);
+    assert.equal(run([input, '--no-split']).code, 0);
+    return /^UID:(.*)$/m.exec(readIcs(dir, `${name}.ics`))[1];
+  };
+  assert.equal(uidOf('seoul'), 'seoul-stay-hotel@calendar-event-generator');
+  assert.equal(uidOf('paris'), 'paris-stay-hotel@calendar-event-generator');
+});
+
+test('a single-event file from before v2.2 without a slug is rebuilt in place', () => {
+  const { dir, input } = fixture({ events: [STAY] });
+  const eventsDir = join(dir, 'events');
+  mkdirSync(eventsDir);
+  writeFileSync(
+    join(eventsDir, '2027-02-05-stay-hotel.ics'),
+    'BEGIN:VCALENDAR\r\nPRODID:-//calendar-event-generator//build-ics.mjs v2.1//EN\r\nBEGIN:VEVENT\r\nUID:stay-hotel@calendar-event-generator\r\n',
+  );
+  const result = run([input]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(
+    readIcs(eventsDir, '2027-02-05-stay-hotel.ics'),
+    /UID:trip-stay-hotel@/,
+  );
+});
+
+test('an "at" alarm on an all-day event uses the time zone of the event', () => {
+  const { dir, input } = fixture({
+    calendar: { slug: 'zone', timezone: 'America/New_York' },
+    events: [
+      {
+        ...STAY,
+        timezone: 'Asia/Tokyo',
+        alarms: [{ at: '2027-03-01T20:00', text: 'Cancel today.' }],
+      },
+      { ...STAY, id: 'default', alarms: [{ at: '2027-03-01T20:00' }] },
+      {
+        ...FLIGHT,
+        alarms: [{ before: '-PT45M', text: 'Leave.' }],
+      },
+    ],
+  });
+  const result = run([input]);
+  assert.equal(result.code, 0, result.stderr);
+  const ics = readIcs(dir, 'zone.ics');
+  assert.match(ics, /TRIGGER;VALUE=DATE-TIME:20270301T110000Z/);
+  assert.match(ics, /TRIGGER;VALUE=DATE-TIME:20270302T010000Z/);
+  assert.match(
+    result.stdout,
+    /⏰ 2027-03-01 20:00 \(Asia\/Tokyo\): Cancel today\./,
+  );
+  assert.match(result.stdout, /⏰ PT45M before the start: Leave\./);
+});
+
+test('a file that another program made is never replaced', () => {
+  const foreign = 'BEGIN:VCALENDAR\r\nPRODID:-//someone else//EN\r\n';
+  for (const path of ['trip.ics', 'events/2027-02-05-stay-hotel.ics']) {
+    const { dir, input } = fixture({ events: [STAY] });
+    mkdirSync(join(dir, 'events'));
+    writeFileSync(join(dir, path), foreign);
+    const result = run([input]);
+    assert.equal(result.code, 1, path);
+    assert.match(result.stderr, /this script did not make it/);
+    assert.equal(readFileSync(join(dir, path), 'utf8'), foreign);
+    assert.equal(
+      existsSync(join(dir, 'trip.ics')),
+      path === 'trip.ics',
+      'nothing else was written',
+    );
+  }
+
+  // An export from another program can carry the UID of an earlier build, and it is still not deleted.
+  const { dir, input } = fixture({ events: [STAY] });
+  const exported = join(dir, 'events', '2027-01-01-old.ics');
+  mkdirSync(join(dir, 'events'));
+  writeFileSync(
+    exported,
+    `${foreign}BEGIN:VEVENT\r\nUID:trip-old@calendar-event-generator\r\n`,
+  );
+  assert.equal(run([input]).code, 0);
+  assert.ok(existsSync(exported));
+});
+
+test('a folder named like an .ics file is skipped, and a file as --out-dir exits 1', () => {
+  const { dir, input } = fixture({ events: [STAY] });
+  mkdirSync(join(dir, 'events', 'old.ics'), { recursive: true });
+  const result = run([input]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.ok(existsSync(join(dir, 'events', 'old.ics')));
+
+  const blocked = run([input, '--out-dir', input]);
+  assert.equal(blocked.code, 1);
+  assert.match(blocked.stderr, /^❌ Cannot make the output folder/);
+});
+
+test('conflicting or mistyped fields and control characters exit 1', () => {
+  const timed = {
+    id: 'a',
+    title: 'A',
+    start: '2027-02-01T10:00',
+    timezone: 'Asia/Tokyo',
+  };
+  for (const [event, expected] of [
+    [
+      { ...timed, end: '2027-02-01T11:00', duration: '5h' },
+      /"end" or "duration", not both/,
+    ],
+    [
+      { ...timed, alarms: [{ before: '1d', at: '2027-01-01T09:00' }] },
+      /"before" or "at", not both/,
+    ],
+    [
+      { ...timed, alarms: [{ before: '1d', text: { a: 1 } }] },
+      /alarms\[0\]\.text must be a string/,
+    ],
+    [
+      { ...timed, attachments: [{ path: 'trip-events.json', label: 5 }] },
+      /attachments\[0\]\.label must be a string/,
+    ],
+    [
+      { ...timed, description: ['page 1\fpage 2'] },
+      /"description" holds a control character/,
+    ],
+    [{ ...STAY, end: '2027-02-04' }, /"end" is before "start"/],
+    [{ ...timed, geo: [139.7, 35.6] }, /"geo" must be/],
+  ]) {
+    const { input } = fixture({ events: [event] });
+    const result = run([input]);
+    assert.equal(result.code, 1, String(expected));
+    assert.match(result.stderr, expected);
+  }
+});
+
+test('warns about a misspelled top-level field', () => {
+  const { input } = fixture({ calender: { slug: 'x' }, events: [STAY] });
+  const result = run([input]);
+  assert.equal(result.code, 0);
+  assert.match(
+    result.stdout,
+    /⚠️ unknown top-level field "calender" is ignored/,
+  );
+});
+
+test('warns about a time that happens twice, and uses the first one for an alarm', () => {
+  const { dir, input } = fixture({
+    calendar: { slug: 'twice', timezone: 'Europe/Lisbon' },
+    events: [
+      {
+        id: 'bus',
+        title: 'Night bus',
+        start: '2027-10-31T00:30',
+        duration: '2h',
+        alarms: [{ at: '2027-10-31T01:30' }],
+      },
+      {
+        id: 'gap',
+        title: 'Gap',
+        start: '2027-03-28T00:30',
+        end: '2027-03-28T01:30',
+        endTimezone: 'Europe/London',
+      },
+    ],
+  });
+  const result = run([input]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /\(bus\): "end" happens twice in Europe\/Lisbon/);
+  assert.match(result.stdout, /\(bus\): alarms\[0\]\.at happens twice/);
+  assert.match(
+    result.stdout,
+    /\(gap\): "end" does not exist in Europe\/London/,
+  );
+  assert.doesNotMatch(result.stdout, /\(bus\): "start"/);
+  assert.match(
+    readIcs(dir, 'twice.ics'),
+    /TRIGGER;VALUE=DATE-TIME:20271031T003000Z/,
+  );
+});
+
+test('folds long lines at 75 octets without splitting a character', () => {
+  // Plain letters fill every line, and the growing prefix moves the fold across the bytes of the wider characters.
+  const texts = ['x', '東京🏨', '🏨'].flatMap((unit) =>
+    Array.from(
+      { length: 8 },
+      (_, index) => `${'x'.repeat(index)}${unit.repeat(200)}`,
+    ),
+  );
+  const { dir, input } = fixture({
+    calendar: { slug: 'fold' },
+    events: texts.map((title, index) => ({ ...STAY, id: `e${index}`, title })),
+  });
+  assert.equal(run([input]).code, 0);
+  const raw = readFileSync(join(dir, 'fold.ics'), 'utf8');
+  const lines = raw.split('\r\n');
+  for (const line of lines)
+    assert.ok(Buffer.byteLength(line, 'utf8') <= 75, `line too long: ${line}`);
+  assert.ok(lines.filter((line) => line.startsWith(' ')).length >= 8);
+  const ics = unfold(raw);
+  for (const title of texts) assert.ok(ics.includes(`SUMMARY:${title}\r\n`));
+});
+
+test('writes the status and coordinates, and escapes backslashes and line breaks', () => {
+  const { dir, input } = fixture({
+    calendar: { slug: 'fields' },
+    events: [
+      {
+        ...STAY,
+        status: 'tentative',
+        geo: [40.75585, -73.9],
+        location: 'C:\\Hall; A, B',
+        description: 'one\r\ntwo\rthree\nfour',
+      },
+    ],
+  });
+  assert.equal(run([input]).code, 0);
+  const ics = readIcs(dir, 'fields.ics');
+  assert.match(ics, /STATUS:TENTATIVE\r\n/);
+  assert.match(ics, /GEO:40\.75585;-73\.9\r\n/);
+  assert.ok(ics.includes('LOCATION:C:\\\\Hall\\; A\\, B\r\n'));
+  assert.ok(ics.includes('DESCRIPTION:one\\ntwo\\nthree\\nfour\r\n'));
 });

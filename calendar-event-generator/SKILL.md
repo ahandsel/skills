@@ -35,6 +35,8 @@ Keep everything local, and do not paste the contents into web tools or external 
   Fold small steps (for example "10:00 arrive" before a "10:30 tour") into the main event, and list the steps in its description, because two events for one visit clutter the day.
 * Give each flight or train leg its own event that starts in the departure time zone and ends in the arrival time zone (`timezone` and `endTimezone`).
   This is the only way a calendar can show "18:50 Tokyo to 16:55 Toronto" correctly.
+* Write every time zone as `UTC` or an IANA name with a slash, such as `Europe/London`, and work it out from the place.
+  Do not copy an abbreviation or an offset from the source, such as `BST`, `EST`, or `+09:00`: the same letters name different zones, and the script rejects them.
 * For lodging, make an all-day "Stay" event from the check-in day to the check-out day, plus short timed check-in and check-out events.
   The all-day bar shows where everyone sleeps each night, and it does not block the day because all-day events are not busy by default.
 * Keep plans that are not booked yet (for example a dinner with 3 restaurant options) as placeholders with `"status": "tentative"`, say "not booked" in the title, and list the options in the description.
@@ -65,6 +67,7 @@ A good order is what it is, who goes, the steps with times, booking details (con
   Do not attach the same file to every related event, because each copy adds the whole file to the calendar.
 * Alarms: add only reminders that help, because too many get ignored.
   Good ones are leaving for something with a fixed start (45 minutes to 1 hour before), online check-in opening (1 day before a flight), tickets that arrive by email the day before, and booking or free-cancellation deadlines (use `at`).
+  For a deadline on an all-day event, such as a hotel stay, set `timezone` on the event or on the alarm when the place is not in the default time zone.
 
 
 ### 4. Write the events JSON
@@ -72,6 +75,7 @@ A good order is what it is, who goes, the steps with times, booking details (con
 * Save it as `<source folder>/calendar/<source name>-events.json` unless the user or the repository has another convention.
 * Keep it after the build.
   It is the editable source, so a changed plan is a small JSON edit and a rebuild.
+* Set `calendar.slug`, so the UIDs stay the same even when the JSON file is renamed.
 
 
 ### 5. Build
@@ -83,13 +87,16 @@ node <skill-dir>/scripts/build-ics.mjs path/to/calendar/trip-events.json
 * Replace the path with the events JSON from step 4.
 * The script writes `<name>.ics` with every event, plus `events/<date>-<time>-<id>.ics` with one event per file, next to the JSON.
   Run it with `--help` for the options (`--out-dir`, `--name`, and `--no-split`).
-* It prints every event with its local start, end, and time zones.
-  Check each line against the source, especially flights, overnight events, and events in another time zone.
-* It stops with a list of problems (exit code 1) when the JSON has a bad date, an unknown time zone, an end before the start, a field of the wrong type, or a missing attachment.
+* Several calendars can share the folder: a rebuild replaces only the files of its own calendar in `events/`.
+* It prints every event with its local start, end, and time zones, and every reminder with its time.
+  Check each line against the source, especially flights, overnight events, deadlines, and events in another time zone.
+* It stops with a list of problems (exit code 1) when the JSON has a bad date, a time zone that is not `UTC` or an IANA name, an end before the start, two fields that conflict (`end` with `duration`, or `before` with `at`), a field of the wrong type, or a missing attachment.
   Fix the JSON and run it again.
+* It also stops, before it writes anything, when an output file exists that another program or another calendar made.
+  Do not delete that file to get past the message; use another `--name` or `--out-dir`, or ask the user.
 * Read every ⚠️ warning.
   An unknown field is usually a typo, such as `endTimeZone` for `endTimezone`, and the script ignores it, so a flight would end in the wrong time zone.
-  A time that a daylight saving change skips, such as 02:30 on the day clocks spring forward, means the source time needs a second look.
+  A time that a daylight saving change skips or repeats, such as 02:30 on the day clocks spring forward, means the source time needs a second look.
 
 
 ### 6. Report
@@ -147,35 +154,35 @@ node <skill-dir>/scripts/build-ics.mjs path/to/calendar/trip-events.json
 
 Calendar fields (all optional):
 
-| Field         | Meaning                                                                                                        |
-| ------------- | -------------------------------------------------------------------------------------------------------------- |
-| `name`        | Calendar name shown when importing the combined file.                                                          |
-| `slug`        | Name of the combined file, and the start of every UID. Keep it the same between builds.                        |
-| `timezone`    | Default IANA time zone for timed events, such as `America/New_York`.                                           |
-| `description` | Calendar description.                                                                                          |
-| `footer`      | Lines added to the end of every event description, such as a link to the full plan.                            |
-| `uidDomain`   | The part of each UID after `@` (default `calendar-event-generator`). Change it only to match an earlier build. |
+| Field         | Meaning                                                                                                            |
+| ------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `name`        | Calendar name shown when importing the combined file.                                                              |
+| `slug`        | Name of the combined file, and the start of every UID (default: the output name). Keep it the same between builds. |
+| `timezone`    | Default time zone for timed events and `at` alarms: `UTC` or an IANA name, such as `America/New_York`.             |
+| `description` | Calendar description.                                                                                              |
+| `footer`      | Lines added to the end of every event description, such as a link to the full plan.                                |
+| `uidDomain`   | The part of each UID after `@` (default `calendar-event-generator`). Change it only to match an earlier build.     |
 
 Event fields:
 
-| Field         | Meaning                                                                                                                                     |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `id`          | Required. Lowercase letters, digits, and hyphens, unique in the file. It makes the UID and the file name, so keep it stable between builds. |
-| `title`       | Required. The event title.                                                                                                                  |
-| `start`       | Required. `YYYY-MM-DDTHH:MM` for a timed event, or `YYYY-MM-DD` for an all-day event.                                                       |
-| `end`         | Timed: `YYYY-MM-DDTHH:MM` in `endTimezone`. All-day: the last day, inclusive (default: the start day).                                      |
-| `duration`    | Timed events only, in place of `end`: `90m`, `1h30m`, or `2h`. With neither, the event lasts 1 hour and the script warns.                   |
-| `timezone`    | IANA time zone of `start` (default: `calendar.timezone`). All-day events have no time zone.                                                 |
-| `endTimezone` | IANA time zone of `end` (default: `timezone`). Use it for flights and trains across time zones.                                             |
-| `location`    | Place name and full street address.                                                                                                         |
-| `geo`         | `[latitude, longitude]` as numbers.                                                                                                         |
-| `url`         | One link shown on the event, usually Google Maps.                                                                                           |
-| `description` | A string, or an array of lines. Lines are kept as written, so start a line with `*` and a space for a bullet.                               |
-| `status`      | `confirmed` (default), `tentative`, or `cancelled`.                                                                                         |
-| `busy`        | `true` or `false` (default: `true` for timed events, `false` for all-day events).                                                           |
-| `categories`  | An array of strings.                                                                                                                        |
-| `attachments` | An array of `{ "path", "label", "link" }`. The file is embedded; `label` and `link` go into the description.                                |
-| `alarms`      | An array of `{ "before": "45m" or "1d" or "-PT45M", "text" }` or `{ "at": "YYYY-MM-DDTHH:MM", "timezone", "text" }`.                        |
+| Field         | Meaning                                                                                                                                                                                                |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `id`          | Required. Lowercase letters, digits, and hyphens, unique in the file. It makes the UID and the file name, so keep it stable between builds.                                                            |
+| `title`       | Required. The event title.                                                                                                                                                                             |
+| `start`       | Required. `YYYY-MM-DDTHH:MM` for a timed event, or `YYYY-MM-DD` for an all-day event.                                                                                                                  |
+| `end`         | Timed: `YYYY-MM-DDTHH:MM` in `endTimezone`. All-day: the last day, inclusive (default: the start day).                                                                                                 |
+| `duration`    | Timed events only, in place of `end`, never with it: `90m`, `1h30m`, or `2h`. With neither, the event lasts 1 hour and the script warns.                                                               |
+| `timezone`    | IANA time zone of `start` (default: `calendar.timezone`). On an all-day event, it applies only to `at` alarms.                                                                                         |
+| `endTimezone` | IANA time zone of `end` (default: `timezone`). Use it for flights and trains across time zones.                                                                                                        |
+| `location`    | Place name and full street address.                                                                                                                                                                    |
+| `geo`         | `[latitude, longitude]` as numbers.                                                                                                                                                                    |
+| `url`         | One link shown on the event, usually Google Maps.                                                                                                                                                      |
+| `description` | A string, or an array of lines. Lines are kept as written, so start a line with `*` and a space for a bullet.                                                                                          |
+| `status`      | `confirmed` (default), `tentative`, or `cancelled`.                                                                                                                                                    |
+| `busy`        | `true` or `false` (default: `true` for timed events, `false` for all-day events).                                                                                                                      |
+| `categories`  | An array of strings.                                                                                                                                                                                   |
+| `attachments` | An array of `{ "path", "label", "link" }`. The file is embedded; `label` and `link` go into the description.                                                                                           |
+| `alarms`      | An array of `{ "before": "45m" or "1d" or "-PT45M", "text" }` or `{ "at": "YYYY-MM-DDTHH:MM", "timezone", "text" }`, where `timezone` defaults to the event's `timezone`, then to `calendar.timezone`. |
 
 For an all-day event, `before` counts back from midnight at the start of the first day, so `"15h"` is 09:00 the day before.
 
@@ -187,5 +194,23 @@ For an all-day event, `before` counts back from midnight at the start of the fir
   After the first import, open one event that has an attachment and check that the file is there.
   If it is not, the `link` line in the description still opens the file.
 * UIDs stay the same between builds, so a rebuilt file describes the same events.
+  The exception is a calendar without a `slug` that was first built before version 2.2 of the script: its UIDs had no prefix, so they change once.
   If a second import shows duplicates, delete the calendar that holds the old import and import the new file into a new calendar.
 * Google Calendar can import the same files, but it ignores embedded attachments and alarms.
+
+
+## Evals
+
+These are notes for a maintainer who changes this skill; skip them when you make a calendar.
+The cases in `evals/` run with `claude plugin eval`.
+A run starts models and costs money, so start one only when the user asks for it:
+
+```zsh
+claude plugin eval <skill-dir> --scaffold --allow-tools Bash Write Edit --no-publish --output-dir <results-dir>
+```
+
+* `--scaffold` runs each case's `place-files.sh`, which puts the input files in the working folder.
+  Without it, the case has nothing to read.
+* `--allow-tools` grants the tools that write and build the calendar, because they are off by default.
+* `--no-publish` keeps the report on your machine, and `--output-dir` keeps the results out of the skill folder.
+* Each prompt names the output file, because a grader reads the built `.ics` file by its path.

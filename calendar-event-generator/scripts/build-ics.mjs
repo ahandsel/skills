@@ -4,7 +4,8 @@
 // * Purpose: Build iCalendar (.ics) files for Apple Calendar from an events JSON file.
 // * The calendar-event-generator skill writes the events JSON from a source file (an itinerary note, a booking email, a PDF, or a schedule), and this script turns that JSON into valid .ics files.
 // * The script handles the iCalendar details that are easy to get wrong by hand: CRLF line endings, line folding at 75 octets, text escaping, time zone (VTIMEZONE) definitions, stable UIDs, alarms, and embedded attachments.
-// * Time zones can be any IANA name, such as America/New_York or Asia/Tokyo.
+// * A time zone must be UTC or an IANA name with a slash, such as America/New_York or Asia/Tokyo.
+//   An abbreviation such as BST or EST, or an offset such as +09:00, is an input error, because it names a different zone or breaks the file.
 // * The VTIMEZONE definitions come from the time zone data in Node.js, so there is no time zone table to maintain.
 // * Attachments, such as booking PDFs, are embedded as base64 with the X-APPLE-FILENAME parameter that Apple Calendar reads.
 // * The events JSON format is documented in the "Events JSON" section of <skill-dir>/SKILL.md.
@@ -16,14 +17,16 @@
 // * <out-dir>/<name>.ics - one calendar file with every event, for importing everything at once.
 // * <out-dir>/events/<date>-<time>-<id>.ics - one file per event, for adding or sharing a single event (skip these with --no-split).
 // * By default, <out-dir> is the folder of the events JSON, and <name> is calendar.slug or the JSON file name without "-events.json" or ".json".
-// * Before writing the single-event files, the script deletes the .ics files in events/ that this script made earlier, so a renamed event does not leave a stale file.
-// * The script never deletes any other file.
-// * It prints a summary of every event (local start, end, and title), then any warnings.
-// * Exit code 0 on success, 1 on an input error (such as a bad date or a missing attachment), and 2 on a usage error.
+// * Before writing the single-event files, the script deletes the .ics files in events/ that it made earlier for the same calendar, so a renamed event does not leave a stale file.
+//   It matches them by UID, so the files of another calendar in the same folder stay.
+// * The script never deletes any other file, and it stops before it writes anything when an output file exists that another program or another calendar made.
+// * It prints a summary of every event (local start, end, title, and each reminder with its time), then any warnings.
+// * Exit code 0 on success, 1 on an input error (such as a bad date, a missing attachment, or an output file that is not safe to replace), and 2 on a usage error.
 // Version history:
+// * v2.2 - 2026-12-17 - Accept only UTC and IANA names with a slash as time zones; delete old single-event files only when they belong to the same calendar; start each UID with the output name when there is no calendar.slug; read an "at" alarm on an all-day event in the time zone of the event, and print every reminder; refuse to replace an .ics file that another program or calendar made; reject "end" with "duration", "before" with "at", control characters, and text fields of the wrong type; and warn about unknown top-level fields and about times that happen twice when clocks go back.
 // * v2.1 - 2026-12-14 - Imported into the skills library: warn about unknown fields and about times that do not exist because of a daylight saving change, check field types (busy, categories, description, attachments, alarms), reject an attachment path that is not a file and an unsafe slug or --name, read only the start of old single-event files, and use <skill-dir> paths in the help.
-// * v2.0 - 2026-11-26 - Made general purpose: reads events from a JSON file, supports any IANA time zone, and moved into the calendar-event-generator skill (was scripts/build-2026-12-18-phl-nyc-calendar.mjs).
-// * v1.1 - 2026-11-26 - Moved from travel/2026-12-18-phl-nyc/calendar/build-calendar.mjs to scripts/.
+// * v2.0 - 2026-11-26 - Made general purpose: reads events from a JSON file, supports any IANA time zone, and moved into the calendar-event-generator skill.
+// * v1.1 - 2026-11-26 - Moved the script to a shared scripts folder.
 // * v1.0 - 2026-11-26 - Initial release, with the event data for one trip inside the script.
 
 import {
@@ -47,10 +50,14 @@ import {
   resolve,
 } from 'node:path';
 
-const VERSION = '2.1';
+const VERSION = '2.2';
 const PRODID_PREFIX = '-//calendar-event-generator//';
 const PRODID = `${PRODID_PREFIX}build-ics.mjs v${VERSION}//EN`;
 const ATTACHMENT_WARN_BYTES = 10 * 1024 * 1024;
+// Enough of an old single-event file to hold its UID, which follows the time zone definitions and precedes any attachment.
+const HEAD_BYTES = 64 * 1024;
+const ZONE_HINT =
+  'use UTC or an IANA name such as "Europe/London", not an abbreviation or an offset';
 
 const MIME_TYPES = {
   '.pdf': 'application/pdf',
@@ -79,6 +86,9 @@ Options:
 Output:
   <out-dir>/<name>.ics                       Every event in one file, for importing everything at once.
   <out-dir>/events/<date>-<time>-<id>.ics    One file per event, for adding or sharing a single event.
+
+A rebuild replaces the files of the same calendar, and keeps the files of other calendars.
+It stops before writing when an output file exists that another program or calendar made.
 
 Exit codes: 0 success, 1 input error, 2 usage error.`);
 }
@@ -125,7 +135,10 @@ class UsageError extends Error {}
 const offsetFormatters = new Map();
 const nameFormatters = new Map();
 
+// Intl alone is too lenient: it reads BST as Bangladesh, EST as a zone without daylight saving time, and +09:00 as a zone that breaks the TZID parameter.
 function isValidTimeZone(timeZone) {
+  if (typeof timeZone !== 'string') return false;
+  if (timeZone !== 'UTC' && !timeZone.includes('/')) return false;
   try {
     new Intl.DateTimeFormat('en-US', { timeZone });
     return true;
@@ -169,15 +182,12 @@ function shortZoneName(timeZone, utcMs) {
   return /^[A-Za-z]{2,6}$/.test(name) ? name : null;
 }
 
+const wallMs = (local) =>
+  Date.UTC(local.year, local.month - 1, local.day, local.hour, local.minute);
+
 // Convert a wall-clock time in a time zone to a UTC instant.
 function localToUtc(local, timeZone) {
-  const wall = Date.UTC(
-    local.year,
-    local.month - 1,
-    local.day,
-    local.hour,
-    local.minute,
-  );
+  const wall = wallMs(local);
   let utc = wall - offsetMinutes(timeZone, wall) * 60000;
   utc = wall - offsetMinutes(timeZone, utc) * 60000;
   return utc;
@@ -375,6 +385,7 @@ const STATUSES = {
 const ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 // A file name stem without folders, for calendar.slug and --name.
 const STEM_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const TOP_FIELDS = new Set(['calendar', 'events']);
 const CALENDAR_FIELDS = new Set([
   'name',
   'slug',
@@ -403,6 +414,8 @@ const EVENT_FIELDS = new Set([
 ]);
 const ATTACHMENT_FIELDS = new Set(['path', 'label', 'link']);
 const ALARM_FIELDS = new Set(['before', 'at', 'timezone', 'text']);
+// Control characters that iCalendar text must not hold; a tab and a line break are fine.
+const CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
 
 const isPlainObject = (value) =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -423,17 +436,52 @@ function isSkippedTime(local, timeZone) {
   return back.hour !== local.hour || back.minute !== local.minute;
 }
 
+// The two UTC instants of a wall-clock time that happens twice, such as 01:30 on the day clocks go back, or null.
+function repeatedInstants(local, timeZone) {
+  const wall = wallMs(local);
+  const day = 24 * 3600 * 1000;
+  const offsets = new Set([
+    offsetMinutes(timeZone, wall - day),
+    offsetMinutes(timeZone, wall + day),
+  ]);
+  const instants = [...offsets]
+    .map((offset) => ({ offset, ms: wall - offset * 60000 }))
+    .filter(({ offset, ms }) => offsetMinutes(timeZone, ms) === offset)
+    .map(({ ms }) => ms)
+    .sort((a, b) => a - b);
+  return instants.length === 2 ? instants : null;
+}
+
+// Say why a wall-clock time is not exact in a time zone, or return null.
+function clockProblem(local, timeZone) {
+  if (isSkippedTime(local, timeZone))
+    return `does not exist in ${timeZone} (clocks skip it for daylight saving time), so calendars shift it`;
+  if (repeatedInstants(local, timeZone))
+    return `happens twice in ${timeZone} (clocks go back), so calendars use the first one`;
+  return null;
+}
+
 function normalize(data, baseDir) {
   const errors = [];
   const warnings = [];
-  const calendar = data?.calendar ?? {};
+  const calendar = isPlainObject(data?.calendar) ? data.calendar : {};
   if (!Array.isArray(data?.events) || data.events.length === 0) {
     errors.push('The JSON needs an "events" array with at least one event.');
     return { errors, warnings };
   }
+  for (const key of unknownFields(data, TOP_FIELDS))
+    warnings.push(`unknown top-level field "${key}" is ignored.`);
+  if (data.calendar !== undefined && !isPlainObject(data.calendar))
+    errors.push('"calendar" must be a JSON object.');
   const defaultZone = calendar.timezone;
   if (defaultZone && !isValidTimeZone(defaultZone))
-    errors.push(`calendar.timezone "${defaultZone}" is not an IANA time zone.`);
+    errors.push(
+      `calendar.timezone "${defaultZone}" is not an IANA time zone; ${ZONE_HINT}.`,
+    );
+  for (const field of ['name', 'description']) {
+    if (calendar[field] !== undefined && typeof calendar[field] !== 'string')
+      errors.push(`calendar.${field} must be a string.`);
+  }
   if (
     calendar.slug !== undefined &&
     (typeof calendar.slug !== 'string' || !STEM_PATTERN.test(calendar.slug))
@@ -481,6 +529,13 @@ function normalize(data, baseDir) {
     }
     event.allDay = start.dateOnly;
     event.start = start;
+    for (const field of ['timezone', 'endTimezone']) {
+      const zone = raw[field] ?? null;
+      if (zone !== null && !isValidTimeZone(zone))
+        fail(`"${field}" "${zone}" is not an IANA time zone; ${ZONE_HINT}.`);
+    }
+    // An all-day event has no time zone of its own, but its "at" alarms do.
+    const eventZone = raw.timezone ?? defaultZone;
 
     if (event.allDay) {
       const end = raw.end === undefined ? start : parseLocal(raw.end);
@@ -494,22 +549,22 @@ function normalize(data, baseDir) {
       if (raw.duration !== undefined)
         fail('"duration" works only for timed events.');
     } else {
-      event.timeZone = raw.timezone ?? defaultZone;
+      event.timeZone = eventZone;
       event.endTimeZone = raw.endTimezone ?? event.timeZone;
+      if (raw.end !== undefined && raw.duration !== undefined)
+        fail('Give "end" or "duration", not both.');
       if (!event.timeZone)
         fail(
           'No time zone: set "timezone" on the event or "calendar.timezone".',
         );
-      else if (!isValidTimeZone(event.timeZone))
-        fail(`"timezone" "${event.timeZone}" is not an IANA time zone.`);
-      else if (!isValidTimeZone(event.endTimeZone))
-        fail(`"endTimezone" "${event.endTimeZone}" is not an IANA time zone.`);
-      else {
+      else if (
+        // A zone that is not valid is already in the list of problems.
+        isValidTimeZone(event.timeZone) &&
+        isValidTimeZone(event.endTimeZone)
+      ) {
         event.startUtc = localToUtc(start, event.timeZone);
-        if (isSkippedTime(start, event.timeZone))
-          warnings.push(
-            `${where}: "start" does not exist in ${event.timeZone} (clocks skip it for daylight saving time), so calendars shift it.`,
-          );
+        const startProblem = clockProblem(start, event.timeZone);
+        if (startProblem) warnings.push(`${where}: "start" ${startProblem}.`);
         if (raw.end !== undefined) {
           const end = parseLocal(raw.end);
           if (!end || end.dateOnly)
@@ -536,10 +591,8 @@ function normalize(data, baseDir) {
         }
         if (event.end) {
           event.endUtc = localToUtc(event.end, event.endTimeZone);
-          if (isSkippedTime(event.end, event.endTimeZone))
-            warnings.push(
-              `${where}: "end" does not exist in ${event.endTimeZone} (clocks skip it for daylight saving time), so calendars shift it.`,
-            );
+          const endProblem = clockProblem(event.end, event.endTimeZone);
+          if (endProblem) warnings.push(`${where}: "end" ${endProblem}.`);
           if (event.endUtc <= event.startUtc)
             fail(
               'The event ends before it starts (check "end" and "endTimezone").',
@@ -568,6 +621,14 @@ function normalize(data, baseDir) {
       fail('"description" must be a string or an array of strings.');
     if (raw.location !== undefined && typeof raw.location !== 'string')
       fail('"location" must be a string.');
+    for (const [field, text] of [
+      ['title', raw.title],
+      ['location', raw.location],
+      ['description', toLines(raw.description).join('\n')],
+    ]) {
+      if (typeof text === 'string' && CONTROL_RE.test(text))
+        fail(`"${field}" holds a control character; remove it.`);
+    }
     for (const field of ['attachments', 'alarms']) {
       if (raw[field] !== undefined && !Array.isArray(raw[field]))
         fail(`"${field}" must be an array.`);
@@ -594,6 +655,13 @@ function normalize(data, baseDir) {
         warnings.push(
           `${where}: attachments[${attachmentIndex}] has an unknown field "${key}", which is ignored.`,
         );
+      for (const field of ['label', 'link']) {
+        if (
+          attachment?.[field] !== undefined &&
+          typeof attachment[field] !== 'string'
+        )
+          fail(`attachments[${attachmentIndex}].${field} must be a string.`);
+      }
       const path = attachment?.path;
       if (typeof path !== 'string' || !path) {
         fail(`attachments[${attachmentIndex}] needs a "path".`);
@@ -627,26 +695,39 @@ function normalize(data, baseDir) {
             `${where}: alarms[${alarmIndex}] has an unknown field "${key}", which is ignored.`,
           );
         const text = alarm?.text ?? event.title;
+        if (alarm?.text !== undefined && typeof alarm.text !== 'string')
+          fail(`alarms[${alarmIndex}].text must be a string.`);
+        if (alarm?.before !== undefined && alarm.at !== undefined)
+          fail(`alarms[${alarmIndex}] must have "before" or "at", not both.`);
         if (alarm?.before !== undefined) {
           const trigger = parseAlarmBefore(alarm.before);
           if (!trigger)
             fail(
               `alarms[${alarmIndex}].before must look like "45m", "2h", "1d", or "-PT45M".`,
             );
-          return { trigger: `TRIGGER:${trigger}`, text };
+          const when = `${String(alarm.before).trim().replace(/^-/, '')} before the start`;
+          return { trigger: `TRIGGER:${trigger}`, text, when };
         }
         if (alarm?.at !== undefined) {
           const at = parseLocal(alarm.at);
-          const zone = alarm.timezone ?? event.timeZone ?? defaultZone;
+          const zone = alarm.timezone ?? eventZone;
           if (!at || at.dateOnly)
             fail(`alarms[${alarmIndex}].at must be "YYYY-MM-DDTHH:MM".`);
           else if (!zone || !isValidTimeZone(zone))
-            fail(`alarms[${alarmIndex}] needs a valid "timezone".`);
-          else
+            fail(
+              `alarms[${alarmIndex}] needs a valid "timezone"; ${ZONE_HINT}.`,
+            );
+          else {
+            const problem = clockProblem(at, zone);
+            if (problem)
+              warnings.push(`${where}: alarms[${alarmIndex}].at ${problem}.`);
+            const utc = repeatedInstants(at, zone)?.[0] ?? localToUtc(at, zone);
             return {
-              trigger: `TRIGGER;VALUE=DATE-TIME:${utcParts(localToUtc(at, zone)).compact}Z`,
+              trigger: `TRIGGER;VALUE=DATE-TIME:${utcParts(utc).compact}Z`,
               text,
+              when: `${isoDate(at)} ${pad(at.hour)}:${pad(at.minute)} (${zone})`,
             };
+          }
           return null;
         }
         fail(`alarms[${alarmIndex}] needs "before" or "at".`);
@@ -677,7 +758,7 @@ function toLines(value) {
   if (value === undefined || value === null) return [];
   return Array.isArray(value)
     ? value.map(String)
-    : String(value).split(/\r?\n/);
+    : String(value).split(/\r\n?|\n/);
 }
 
 // ----------------------------
@@ -689,7 +770,7 @@ function escapeText(text) {
     .replace(/\\/g, '\\\\')
     .replace(/;/g, '\\;')
     .replace(/,/g, '\\,')
-    .replace(/\r?\n/g, '\\n');
+    .replace(/\r\n?|\n/g, '\\n');
 }
 
 function escapeParam(value) {
@@ -742,10 +823,10 @@ function base64Of(fullPath) {
   return base64Cache.get(fullPath);
 }
 
-function eventLines(event, { stamp, uidSuffix }) {
+function eventLines(event, { stamp, makeUid }) {
   const lines = [
     'BEGIN:VEVENT',
-    `UID:${uidSuffix.prefix}${event.id}@${uidSuffix.domain}`,
+    `UID:${makeUid(event.id)}`,
     `DTSTAMP:${stamp}`,
     'SEQUENCE:0',
   ];
@@ -785,7 +866,7 @@ function eventLines(event, { stamp, uidSuffix }) {
   return lines;
 }
 
-function buildCalendar(events, { calendar, stamp, uidSuffix, named }) {
+function buildCalendar(events, { calendar, stamp, makeUid, named }) {
   const zones = new Set();
   const years = [];
   for (const event of events) {
@@ -808,7 +889,7 @@ function buildCalendar(events, { calendar, stamp, uidSuffix, named }) {
   for (const zone of zones)
     lines.push(...vtimezoneLines(zone, Math.min(...years), Math.max(...years)));
   for (const event of events)
-    lines.push(...eventLines(event, { stamp, uidSuffix }));
+    lines.push(...eventLines(event, { stamp, makeUid }));
   lines.push('END:VCALENDAR');
   return `${lines.map(foldLine).join('\r\n')}\r\n`;
 }
@@ -832,6 +913,45 @@ function readHead(path, bytes) {
   } finally {
     closeSync(fd);
   }
+}
+
+// Look at an existing path: whether it is a file, whether this script made it, and its first UID.
+function inspectIcs(path) {
+  if (!statSync(path).isFile()) return { isFile: false };
+  const head = readHead(path, HEAD_BYTES).replace(/\r\n[ \t]/g, '');
+  return {
+    isFile: true,
+    isOurs: head
+      .split(/\r?\n/)
+      .some((line) => line.startsWith(`PRODID:${PRODID_PREFIX}`)),
+    uid: /^UID:(.*)$/m.exec(head)?.[1] ?? null,
+  };
+}
+
+// True when the UID of an old single-event file is the UID that this calendar gives to the event id in the file name.
+// Comparing the whole UID matters, because the UIDs of a calendar "trip-2" also start with "trip-".
+function isSameCalendar(file, uid, makeUid) {
+  const stem = /^\d{4}-\d{2}-\d{2}-(.+)\.ics$/.exec(file)?.[1];
+  if (!stem || !uid) return false;
+  return [stem, stem.replace(/^\d{4}-/, '')].some((id) => makeUid(id) === uid);
+}
+
+// List the reasons not to write: an output path that holds the work of another program or another calendar.
+function findConflicts(combinedPath, eventTargets, { makeUid, uidDomain }) {
+  const conflicts = [];
+  const check = (path, id) => {
+    if (!existsSync(path)) return;
+    const { isFile, isOurs, uid } = inspectIcs(path);
+    if (!isFile) conflicts.push(`${path} exists and is not a file.`);
+    else if (!isOurs)
+      conflicts.push(`${path} exists, and this script did not make it.`);
+    // Before v2.2, a calendar without a slug had a UID without a prefix, so that form may be an earlier build of this event.
+    else if (id && uid !== makeUid(id) && uid !== `${id}@${uidDomain}`)
+      conflicts.push(`${path} belongs to another calendar (UID ${uid}).`);
+  };
+  check(combinedPath, null);
+  for (const { path, id } of eventTargets) check(path, id);
+  return conflicts;
 }
 
 function eventFileName(event) {
@@ -919,18 +1039,44 @@ function main(argv) {
     );
     return 2;
   }
-  const uidSuffix = {
-    prefix: calendar.slug ? `${calendar.slug}-` : '',
-    domain: calendar.uidDomain ?? 'calendar-event-generator',
-  };
+  // Without a slug, the output name keeps the UIDs of two calendars apart.
+  const uidPrefix = escapeText((calendar.slug ?? name).normalize('NFC'));
+  const uidDomain = calendar.uidDomain ?? 'calendar-event-generator';
+  const makeUid = (id) => `${uidPrefix}-${id}@${uidDomain}`;
   const stamp = `${utcParts(Date.now()).compact}Z`;
   const sorted = [...events].sort((a, b) => sortKey(a) - sortKey(b));
 
-  mkdirSync(outDir, { recursive: true });
   const combinedPath = join(outDir, `${name}.ics`);
+  const eventsDir = join(outDir, 'events');
+  const eventTargets = options.split
+    ? sorted.map((event) => ({
+        event,
+        id: event.id,
+        path: join(eventsDir, eventFileName(event)),
+      }))
+    : [];
+  const conflicts = findConflicts(combinedPath, eventTargets, {
+    makeUid,
+    uidDomain,
+  });
+  if (conflicts.length > 0) {
+    console.error('❌ Nothing was written, to keep existing files:');
+    for (const conflict of conflicts) console.error(`   * ${conflict}`);
+    console.error(
+      '   Use another --name or --out-dir, or move the file away first.',
+    );
+    return 1;
+  }
+
+  try {
+    mkdirSync(options.split ? eventsDir : outDir, { recursive: true });
+  } catch (error) {
+    console.error(`❌ Cannot make the output folder: ${error.message}`);
+    return 1;
+  }
   writeFileSync(
     combinedPath,
-    buildCalendar(sorted, { calendar, stamp, uidSuffix, named: true }),
+    buildCalendar(sorted, { calendar, stamp, makeUid, named: true }),
     'utf8',
   );
   const show = (path) => relative(process.cwd(), path) || path;
@@ -939,32 +1085,44 @@ function main(argv) {
   );
 
   if (options.split) {
-    const eventsDir = join(outDir, 'events');
-    mkdirSync(eventsDir, { recursive: true });
     let removed = 0;
-    for (const file of readdirSync(eventsDir).filter((item) =>
-      item.endsWith('.ics'),
-    )) {
-      const head = readHead(join(eventsDir, file), 400);
-      if (head.includes(`PRODID:${PRODID_PREFIX}`)) {
-        rmSync(join(eventsDir, file));
+    let kept = 0;
+    for (const entry of readdirSync(eventsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.ics')) continue;
+      const path = join(eventsDir, entry.name);
+      const { isOurs, uid } = inspectIcs(path);
+      if (!isOurs) continue;
+      if (isSameCalendar(entry.name, uid, makeUid)) {
+        rmSync(path);
         removed += 1;
+      } else if (!eventTargets.some((target) => target.path === path)) {
+        kept += 1;
       }
     }
-    for (const event of sorted) {
+    for (const { event, path } of eventTargets) {
       writeFileSync(
-        join(eventsDir, eventFileName(event)),
-        buildCalendar([event], { calendar, stamp, uidSuffix, named: false }),
+        path,
+        buildCalendar([event], { calendar, stamp, makeUid, named: false }),
         'utf8',
       );
     }
+    const notes = [
+      ...(removed ? [`replaced ${removed} older files`] : []),
+      ...(kept
+        ? [`kept ${kept} file(s) of other calendars or older builds`]
+        : []),
+    ];
     console.log(
-      `✅ Wrote ${sorted.length} single-event files to ${show(eventsDir)}/${removed ? ` (replaced ${removed} older files)` : ''}`,
+      `✅ Wrote ${sorted.length} single-event files to ${show(eventsDir)}/${notes.length ? ` (${notes.join(', ')})` : ''}`,
     );
   }
 
   console.log('\n📅 Events (local times):');
-  for (const event of sorted) console.log(summaryLine(event));
+  for (const event of sorted) {
+    console.log(summaryLine(event));
+    for (const alarm of event.alarms)
+      console.log(`    ⏰ ${alarm.when}: ${alarm.text}`);
+  }
   for (const warning of warnings) console.log(`⚠️ ${warning}`);
   return 0;
 }
