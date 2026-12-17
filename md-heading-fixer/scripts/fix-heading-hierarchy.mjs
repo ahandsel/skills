@@ -8,17 +8,24 @@
 //   (`**text**` / `__text__`) from heading text, and rewrites setext headings as
 //   ATX. YAML frontmatter, other heading text, and every other byte are
 //   preserved, so in-page anchor links stay valid (GitHub slugs ignore bold).
-// * Fenced code blocks and HTML comment blocks (a line that starts with `<!--`,
-//   through the line that holds `-->`) are skipped, so a `#` or `---` inside
-//   them is never a heading. Bold markers inside inline code spans are kept,
-//   and an indented code line above `---` is never turned into a heading.
-// * A link reference definition, or a line that continues a list item, a
-//   blockquote, or a table, is never setext heading text, so the `---` under
-//   it stays a thematic break.
-// * Leveling rule: the first heading in the body is pinned as the sole H1 and is
-//   never popped from the stack, so a section sharing the title's original level
-//   becomes its child (H2) instead of a second H1. Each heading is exactly one
-//   level deeper than its nearest logical parent, so no level is ever skipped.
+// * Code and HTML blocks are skipped, so a `#` or `---` inside them is never a
+//   heading: fenced code, also when the fence starts on a list item line
+//   (`1. ```bash`), indented code, and HTML blocks such as comments, `<pre>`,
+//   `<script>`, `<style>`, and `<details>`. Bold markers inside inline code
+//   spans are kept.
+// * An underline is found as CommonMark finds it, so the `---` under a link
+//   reference definition, or under a line that continues a list item, a
+//   blockquote, or a table, stays a thematic break. So does the `---` under a
+//   `:::` container line.
+// * Front matter `title`: markdownlint counts it as the H1, so when it is
+//   present, every body heading is H2 or deeper, also a body H1.
+// * Input must be UTF-8. A byte order mark and each line ending, also in a file
+//   that mixes CRLF and LF, are kept.
+// * Leveling rule: the first heading in the body (or the front matter `title`)
+//   is pinned as the sole H1 and is never popped from the stack, so a section
+//   sharing the title's original level becomes its child (H2) instead of a
+//   second H1. Each heading is exactly one level deeper than its nearest logical
+//   parent, so no level is ever skipped.
 // * H2 rule store: headings listed in `h2-headings.json` (next to this script)
 //   are pinned directly under the title as H2 wherever they sit in the outline,
 //   even when an import nested them under another heading. Matching is
@@ -34,11 +41,19 @@
 // * Default (check) mode: a per-file report of the heading changes that would be
 //   made, tagged `[H2 rule]` and/or `[bold removed]`. Exits 1 if any file needs
 //   changes, 0 if all are clean. `L<n>` line numbers point at the input file.
-// * --write: applies the changes in place and prints a summary. Exits 0.
+// * --write: applies the changes in place and prints a summary. Exits 0. A file
+//   that cannot be written is reported, and the other files are still written.
 // * --json: a machine-readable array of per-file results.
 // * Exit codes: 0 = clean / written, 1 = changes needed (check mode), 2 = usage
-//   or config error (no files, unreadable file, bad --h2-config).
+//   or config error (no files, a file that cannot be read or written or that is
+//   not UTF-8, bad --h2-config).
 // Version history:
+// * v1.5 - 2026-12-17 - Skip a code fence that starts on a list item line, and
+//   HTML blocks, with a CommonMark block scanner that also finds the setext
+//   underlines. Start body headings at H2 when the front matter has a `title`.
+//   Refuse a file that is not UTF-8. Keep a byte order mark and mixed line
+//   endings. Exit 2 when a file cannot be written. Set the exit code instead of
+//   calling process.exit(), so piped output is never cut off.
 // * v1.4 - 2026-12-08 - Never turn a link reference definition, or a line that
 //   continues a list item, a blockquote, or a table, into a setext heading.
 // * v1.3 - 2026-12-08 - Skip HTML comment blocks like fenced code blocks; keep
@@ -56,17 +71,11 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 
 const ATX_RE = /^( {0,3})(#{1,6})(?:[ \t]|$)/;
-const SETEXT_H1_RE = /^ {0,3}=+[ \t]*$/;
-const SETEXT_H2_RE = /^ {0,3}-+[ \t]*$/;
-const FENCE_RE = /^( {0,3})(`{3,}|~{3,})(.*)$/;
-const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
-const COMMENT_OPEN_RE = /^ {0,3}<!--/;
-// Four columns of indentation start an indented code block line.
-const INDENTED_CODE_RE = /^(?: {4}| {0,3}\t)/;
-// A link reference definition, such as `[docs]: https://example.com/docs`.
+// A line that starts like a link reference definition or a footnote.
 const DEFINITION_RE = /^ {0,3}\[[^\]]+\]:/;
-// A list item: indent, marker, and the spaces after the marker.
-const LIST_ITEM_RE = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+|$)/;
+// The front matter line that markdownlint counts as the document title (its default
+// `front_matter_title` pattern).
+const TITLE_KEY_RE = /^\s*"?title"?\s*[:=]/i;
 // Placeholders that stand in for code spans while bold is stripped.
 const CODE_SPAN_RE = /(\d+)/g;
 
@@ -84,6 +93,16 @@ function printUsage() {
       '  --json             Emit a machine-readable JSON array instead of a report.',
       '  --h2-config <path> Use a different "always H2" rule store (default: h2-headings.json).',
       '  --help             Show this help.',
+      '',
+      '  The first heading becomes the only H1. When the front matter has a title,',
+      '  that title counts as the H1, so every body heading is H2 or deeper.',
+      '  Code blocks and HTML blocks are never changed.',
+      '',
+      'Exit codes:',
+      '  0  every file is clean, or --write finished',
+      '  1  check mode found files that need fixing',
+      '  2  usage or config error, or a file that cannot be read or written or that',
+      '     is not UTF-8',
     ].join('\n'),
   );
 }
@@ -263,158 +282,275 @@ function frontmatterEndIndex(lines) {
   return -1;
 }
 
-// Mark each line that is inside (or is a delimiter of) a fenced code block or an
-// HTML comment block, so a `#` or `---` inside one is never mistaken for a
-// heading. A comment block starts with `<!--` at the start of a line and ends on
-// the first line that holds `-->`, as in CommonMark. A comment that starts later
-// in a line, such as `## Title <!-- omit in toc -->`, does not mask the line.
-function computeMasked(lines, start) {
-  const masked = new Array(lines.length).fill(false);
-  let fence = null;
-  let inComment = false;
-  for (let i = start; i < lines.length; i++) {
-    const line = lines[i];
-    if (inComment) {
-      masked[i] = true;
-      if (line.includes('-->')) inComment = false;
-    } else if (!fence) {
-      const m = line.match(FENCE_RE);
-      // A backtick info string cannot itself contain a backtick.
-      if (m && !(m[2][0] === '`' && m[3].includes('`'))) {
-        fence = { char: m[2][0], len: m[2].length };
-        masked[i] = true;
-      } else if (COMMENT_OPEN_RE.test(line)) {
-        masked[i] = true;
-        inComment = !line.includes('-->');
-      }
-    } else {
-      masked[i] = true;
-      const cm = line.match(FENCE_CLOSE_RE);
-      if (cm && cm[1][0] === fence.char && cm[1].length >= fence.len)
-        fence = null;
-    }
-  }
-  return masked;
-}
+// ---------------------------------------------------------------------------
+// Block scanner
 
-// A line that can serve as setext heading content: a plain paragraph line, not a
-// heading, list, blockquote, fence, table row, link reference definition, or another
-// setext underline.
-function isParagraphText(s) {
-  if (!s || s.trim() === '') return false;
-  if (ATX_RE.test(s)) return false;
-  if (DEFINITION_RE.test(s)) return false;
-  if (/^ {0,3}>/.test(s)) return false;
-  if (/^ {0,3}([-*+]|\d{1,9}[.)])(\s|$)/.test(s)) return false;
-  if (/^ {0,3}(`{3,}|~{3,})/.test(s)) return false;
-  if (SETEXT_H1_RE.test(s) || SETEXT_H2_RE.test(s)) return false;
-  if (s.includes('|')) return false; // avoid table rows
-  return true;
-}
+const SCAN_ITEM_RE = /^(?:[*+-]|(\d{1,9})[.)])(?=[ \t]|$)/;
+const SCAN_FENCE_RE = /^(`{3,}|~{3,})(.*)$/;
+const SCAN_BREAK_RE = /^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const SCAN_DEFINITION_RE =
+  /^\[(?:[^[\]\\]|\\.)+\]:[ \t]*(?:<[^<>]*>|[^\s<]\S*)(?:[ \t]+("[^"]*"|'[^']*'|\([^()]*\)))?$/;
+const SCAN_TITLE_RE = /^(?:"[^"]*"|'[^']*'|\([^()]*\))$/;
+// The start and the end of each kind of HTML block, in the order of the CommonMark list.
+// A `null` end means that the block runs to the next blank line.
+const SCAN_HTML = [
+  [
+    /^<(?:script|pre|style|textarea)(?:[\s>]|$)/i,
+    /<\/(?:script|pre|style|textarea)>/i,
+  ],
+  [/^<!--/, /-->/],
+  [/^<\?/, /\?>/],
+  [/^<![A-Za-z]/, />/],
+  [/^<!\[CDATA\[/, /\]\]>/],
+  [
+    /^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:\s|\/?>|$)/i,
+    null,
+  ],
+];
+// A line that holds one complete tag starts an HTML block too, but not inside a paragraph.
+const SCAN_TAG_RE =
+  /^(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:@#][\w.:@-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*\/?>|<\/[A-Za-z][A-Za-z0-9-]*\s*>)\s*$/;
 
-// Width of leading whitespace, with tab stops every 4 columns.
-function indentWidth(s) {
+// Turn leading tabs into spaces, with tab stops every 4 columns, for text at `column`.
+function expandIndent(text, column) {
+  const [lead] = /^[ \t]*/.exec(text);
+  if (!lead.includes('\t')) return text;
   let width = 0;
-  for (const ch of /^[ \t]*/.exec(s)[0]) {
-    width = ch === '\t' ? width + 4 - (width % 4) : width + 1;
-  }
-  return width;
+  for (const ch of lead) width += ch === '\t' ? 4 - ((column + width) % 4) : 1;
+  return ' '.repeat(width) + text.slice(lead.length);
 }
 
-// True when the line under `s` continues the block that `s` starts: the paragraph of a list
-// item or a blockquote (as a lazy continuation line), or a table.
-function continuesContainer(s) {
-  return /^ {0,3}>/.test(s) || LIST_ITEM_RE.test(s) || s.includes('|');
+// Report the block that holds each line, as CommonMark parses blocks, so code and HTML are
+// never read as prose, also inside list items and blockquotes.
+// Each line gets { kind, text, depth, start }:
+// * kind: 'blank', 'fence', 'code' (an indented code block), 'html', 'heading', 'setext' (an
+//   underline), 'break' (a thematic break or a `:::` line), 'text', or 'front' (before `from`).
+// * text: the line after its list and quote markers. depth: how many of them hold the line.
+// * start: the index of the first line of the fence, the HTML block, or the paragraph. For an
+//   underline, it is the first line of the heading text, after any link definitions.
+// `unclosed` is the index of a top-level fence or HTML block that is never closed, or -1.
+function scanBlocks(lines, from = 0) {
+  const blocks = [];
+  let open = []; // The list items ({ width }) and quotes ({ quote }) that hold the line.
+  let leaf = null; // The open fence, indented code, HTML block, or paragraph.
+  for (let i = 0; i < lines.length; i += 1) {
+    if (i < from) {
+      blocks.push({ kind: 'front', text: lines[i], depth: 0, start: 0 });
+      continue;
+    }
+    let column = 0;
+    let text = expandIndent(lines[i], 0);
+    const take = (count) => {
+      column += count;
+      text = expandIndent(text.slice(count), column);
+    };
+    const indent = () => /^ */.exec(text)[0].length;
+    const isBlank = () => /^[ \t]*$/.test(text);
+    const add = (kind, start = i) =>
+      blocks.push({ kind, text, depth: open.length, start });
+
+    // Find the open containers that still hold this line.
+    let held = 0;
+    for (; held < open.length; held += 1) {
+      const container = open[held];
+      if (container.quote) {
+        if (indent() > 3 || text[indent()] !== '>') break;
+        take(indent() + 1);
+        if (text[0] === ' ') take(1);
+      } else if (isBlank()) {
+        if (container.empty) break;
+        take(Math.min(indent(), container.width));
+      } else if (indent() >= container.width) {
+        take(container.width);
+        container.empty = false;
+      } else break;
+    }
+    const inside = held === open.length;
+    // Only a paragraph can go on without the markers of its containers.
+    if (!inside && !leaf?.paragraph) leaf = null;
+
+    if (leaf?.fence) {
+      add('fence', leaf.start);
+      const close = SCAN_FENCE_RE.exec(text.trimStart());
+      if (
+        close &&
+        indent() <= 3 &&
+        close[1][0] === leaf.fence[0] &&
+        close[1].length >= leaf.fence.length &&
+        /^[ \t]*$/.test(close[2])
+      ) {
+        leaf = null;
+      }
+      continue;
+    }
+    if (leaf?.html && (leaf.end || !isBlank())) {
+      add('html', leaf.start);
+      if (leaf.end?.test(text)) leaf = null;
+      continue;
+    }
+    if (isBlank()) {
+      open = open.slice(0, held);
+      if (!leaf?.code) leaf = null;
+      add('blank');
+      continue;
+    }
+    if (leaf?.code && indent() > 3) {
+      add('code', leaf.start);
+      continue;
+    }
+
+    // A title may follow its link definition on the next line.
+    if (leaf?.untitled && inside && SCAN_TITLE_RE.test(text.trim())) {
+      add('text');
+      leaf = { paragraph: true, start: i + 1, untitled: false };
+      continue;
+    }
+    // After link definitions alone, the next line starts a new block.
+    let paragraph = leaf?.paragraph && leaf.start < i ? leaf : null;
+    leaf = null;
+    // A new block closes the open paragraph, and the containers that do not hold the line.
+    const begin = () => {
+      open = open.slice(0, held);
+      paragraph = null;
+    };
+    while (blocks.length === i) {
+      const pad = indent();
+      const body = text.slice(pad);
+      if (pad > 3) {
+        if (paragraph) break;
+        begin();
+        add('code');
+        leaf = { code: true, start: i };
+        break;
+      }
+      const fence = SCAN_FENCE_RE.exec(body);
+      const html = SCAN_HTML.find(([start]) => start.test(body));
+      const item = SCAN_ITEM_RE.exec(body);
+      const isEmptyItem =
+        item !== null && /^[ \t]*$/.test(body.slice(item[0].length));
+      if (body[0] === '>') {
+        begin();
+        take(pad + 1);
+        if (text[0] === ' ') take(1);
+        open.push({ quote: true });
+        held = open.length;
+        if (isBlank()) add('blank');
+      } else if (/^#{1,6}(?:[ \t]|$)/.test(body)) {
+        begin();
+        add('heading');
+      } else if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) {
+        begin();
+        add('fence');
+        leaf = { fence: fence[1], start: i };
+      } else if (html || (!paragraph && SCAN_TAG_RE.test(body))) {
+        begin();
+        add('html');
+        const end = html?.[1] ?? null;
+        if (!end?.test(body)) leaf = { html: true, end, start: i };
+      } else if (paragraph && inside && /^(?:=+|-+)[ \t]*$/.test(body)) {
+        add('setext', paragraph.start);
+        paragraph = null;
+      } else if (SCAN_BREAK_RE.test(body) || body.startsWith(':::')) {
+        begin();
+        add('break');
+      } else if (
+        item &&
+        // Only a bullet or a 1 with text after it can start a list inside a paragraph.
+        !(paragraph && inside && (isEmptyItem || Number(item[1] ?? 1) !== 1))
+      ) {
+        begin();
+        take(pad + item[0].length);
+        const gap = indent();
+        const padding = isEmptyItem || gap > 4 ? 1 : gap;
+        take(Math.min(gap, padding));
+        open.push({
+          width: pad + item[0].length + padding,
+          empty: isEmptyItem,
+        });
+        held = open.length;
+        if (isEmptyItem) add('blank');
+      } else break;
+    }
+    if (blocks.length > i) continue;
+
+    // Paragraph text. Link definitions at its start are not part of the paragraph.
+    if (!paragraph) {
+      begin();
+      paragraph = { paragraph: true, start: i, untitled: false };
+    }
+    if (paragraph.start === i) {
+      const definition = SCAN_DEFINITION_RE.exec(text.trim());
+      if (definition) paragraph.start = i + 1;
+      paragraph.untitled = definition !== null && !definition[1];
+    }
+    leaf = paragraph;
+    add('text', Math.min(paragraph.start, i));
+  }
+  const unclosed =
+    leaf && open.length === 0 && (leaf.fence || leaf.end) ? leaf.start : -1;
+  return { blocks, unclosed };
 }
 
-// True when `lines[idx]` is indented into the content of a list item above it, after a
-// blank line. A `---` under it with less indent is outside that item, so it is a thematic
-// break, not the line's underline.
-function isInsideListItem(lines, idx) {
-  const indent = indentWidth(lines[idx]);
-  if (indent === 0) return false;
-  for (let k = idx - 1; k >= 0; k--) {
-    const line = lines[k];
-    if (line.trim() === '' || indentWidth(line) >= indent) continue;
-    const item = LIST_ITEM_RE.exec(line);
-    if (!item) return false;
-    const gap = item[3] === '' ? 1 : item[3].replace(/\t/g, '    ').length;
-    const content = indentWidth(line) + item[2].length + (gap > 4 ? 1 : gap);
-    return content <= indent;
-  }
-  return false;
+// ---------------------------------------------------------------------------
+// Headings
+
+// Split text into lines and the line ending of each one ('' after the last line), so a file
+// with mixed endings is read correctly and every ending is written back as it was.
+function splitLines(text) {
+  const parts = text.split(/(\r?\n)/);
+  return {
+    lines: parts.filter((_, i) => i % 2 === 0),
+    endings: [...parts.filter((_, i) => i % 2 === 1), ''],
+  };
 }
 
 // Rewrite single-line setext headings (`text` underlined by `===` / `---`) as
-// ATX headings so they can be leveled. Returns the new line array, the
-// conversions, and `origLine`, which maps each new line index to its 1-based
+// ATX headings so they can be leveled. Returns the new lines, their line endings,
+// the conversions, and `origLine`, which maps each new line index to its 1-based
 // line number in the input (dropped underlines shift the later lines up).
-function convertSetext(lines, bodyStart) {
-  const masked = computeMasked(lines, bodyStart);
-  const out = [];
-  const origLine = [];
-  const conversions = [];
+function convertSetext(lines, endings, bodyStart) {
+  const { blocks } = scanBlocks(lines, bodyStart);
+  const out = { lines: [], endings: [], origLine: [], conversions: [] };
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+    const { kind, depth, start } = blocks[i];
+    const prev = out.lines[out.lines.length - 1];
+    // Only a top-level heading with one line of text is converted. Two or more
+    // lines of text need a manual fix, because an ATX heading is one line. A
+    // line with a `|` may be a one-column table in some renderers, and a line
+    // that starts like a definition may be a footnote, so both stay.
     if (
-      i > bodyStart &&
-      !masked[i] &&
-      !masked[i - 1] &&
-      i - 1 >= bodyStart &&
-      out.length > 0
+      kind === 'setext' &&
+      depth === 0 &&
+      start === i - 1 &&
+      !prev.includes('|') &&
+      !DEFINITION_RE.test(prev)
     ) {
-      const isH1u = SETEXT_H1_RE.test(line);
-      const isH2u = SETEXT_H2_RE.test(line);
-      const prev = out[out.length - 1];
-      // A multi-line setext heading (two or more paragraph lines above the
-      // underline) is left untouched: converting only the last line would
-      // orphan the rest and change the document. Convert single-line setext
-      // only; a real multi-line one needs a manual fix. Definition lines
-      // directly under paragraph text belong to that paragraph, because a
-      // definition cannot interrupt a paragraph.
-      let above = out.length - 2;
-      while (above >= 0 && DEFINITION_RE.test(out[above])) above--;
-      const twoAbove = above >= 0 ? out[above] : '';
-      const multiLine = isParagraphText(twoAbove);
-      // An indented code line is not heading text: the `---` below it is a
-      // thematic break, so converting it would lose both.
-      const indentedCode = INDENTED_CODE_RE.test(prev);
-      // A line that continues a list item, a blockquote, or a table is not
-      // heading text either: the underline cannot join that block, so it is a
-      // thematic break.
-      const continuation =
-        (above === out.length - 2 && continuesContainer(twoAbove)) ||
-        isInsideListItem(out, out.length - 1);
-      if (
-        (isH1u || isH2u) &&
-        isParagraphText(prev) &&
-        !indentedCode &&
-        !multiLine &&
-        !continuation
-      ) {
-        const level = isH1u ? 1 : 2;
-        const text = prev.trim();
-        out[out.length - 1] = '#'.repeat(level) + ' ' + text;
-        conversions.push({ text, level });
-        continue; // drop the underline line
-      }
+      const level = lines[i].trim()[0] === '=' ? 1 : 2;
+      const text = prev.trim();
+      out.lines[out.lines.length - 1] = '#'.repeat(level) + ' ' + text;
+      out.endings[out.endings.length - 1] = endings[i];
+      out.conversions.push({ text, level });
+      continue; // drop the underline line
     }
-    out.push(line);
-    origLine.push(i + 1);
+    out.lines.push(lines[i]);
+    out.endings.push(endings[i]);
+    out.origLine.push(i + 1);
   }
-  return { lines: out, origLine, conversions };
+  return out;
 }
 
 // Walk the ATX headings and assign gap-free levels with the title pinned as a
-// never-popped stack root. Headings whose key is in `forcedH2` are pinned as
-// direct children of the title (H2). Bold emphasis is stripped from every
-// heading. Mutates `lines` in place; returns the change list, whose line
-// numbers come from `origLine` so they point at the input file.
-function levelHeadings(lines, origLine, bodyStart, forcedH2) {
-  const masked = computeMasked(lines, bodyStart);
+// never-popped stack root. The title is the first heading, or the front matter
+// `title` when `hasTitle` is true, so every body heading is then H2 or deeper.
+// Headings whose key is in `forcedH2` are pinned as direct children of the
+// title (H2). Bold emphasis is stripped from every heading. Mutates `lines` in
+// place; returns the change list, whose line numbers come from `origLine` so
+// they point at the input file.
+function levelHeadings(lines, origLine, bodyStart, forcedH2, hasTitle) {
+  const { blocks } = scanBlocks(lines, bodyStart);
   const headings = [];
   for (let i = bodyStart; i < lines.length; i++) {
-    if (masked[i]) continue;
+    if (blocks[i].kind === 'fence' || blocks[i].kind === 'html') continue;
     const m = lines[i].match(ATX_RE);
     if (m) {
       const text = extractHeadingText(lines[i], m[1], m[2].length);
@@ -422,13 +558,14 @@ function levelHeadings(lines, origLine, bodyStart, forcedH2) {
     }
   }
 
-  const stack = [];
+  const stack = hasTitle ? [{ orig: 0, level: 1 }] : [];
   const changes = [];
   let clamped = 0;
   headings.forEach((h, idx) => {
-    const forced = idx > 0 && forcedH2.has(headingMatchKey(h.text));
+    const isTitle = idx === 0 && !hasTitle;
+    const forced = !isTitle && forcedH2.has(headingMatchKey(h.text));
     let newLevel;
-    if (idx === 0) {
+    if (isTitle) {
       newLevel = 1;
       stack.push({ orig: h.origLevel, level: 1 });
     } else if (forced) {
@@ -470,22 +607,46 @@ function levelHeadings(lines, origLine, bodyStart, forcedH2) {
   return { changes, clamped };
 }
 
+// Read a file as strict UTF-8, so a file in another encoding is never rewritten
+// with replacement characters. The byte order mark is kept in the text.
+function readText(path) {
+  const bytes = readFileSync(path);
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+      bytes,
+    );
+  } catch {
+    throw new Error('the file is not valid UTF-8, so it was left unchanged');
+  }
+}
+
 function processFile(path, forcedH2) {
-  const raw = readFileSync(path, 'utf8');
-  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
-  const fmEnd = frontmatterEndIndex(raw.split(eol));
-  const bodyStart = fmEnd >= 0 ? fmEnd + 1 : 0;
+  const raw = readText(path);
+  const bom = raw.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const source = splitLines(raw.slice(bom.length));
+  const fmEnd = frontmatterEndIndex(source.lines);
+  const bodyStart = fmEnd + 1;
+  const hasTitle = source.lines
+    .slice(1, Math.max(fmEnd, 1))
+    .some((line) => TITLE_KEY_RE.test(line));
 
-  const setext = convertSetext(raw.split(eol), bodyStart);
-  const lines = setext.lines;
-  const lvl = levelHeadings(lines, setext.origLine, bodyStart, forcedH2);
+  const setext = convertSetext(source.lines, source.endings, bodyStart);
+  const { lines, endings } = setext;
+  const lvl = levelHeadings(
+    lines,
+    setext.origLine,
+    bodyStart,
+    forcedH2,
+    hasTitle,
+  );
 
-  const newContent = lines.join(eol);
+  const newContent = bom + lines.map((line, i) => line + endings[i]).join('');
   return {
     path,
     raw,
     newContent,
     changed: newContent !== raw,
+    frontMatterTitle: hasTitle,
     setextConversions: setext.conversions,
     levelChanges: lvl.changes,
     clamped: lvl.clamped,
@@ -512,6 +673,11 @@ function reportFile(r) {
     const tag = tags.length ? `  [${tags.join(', ')}]` : '';
     console.log(`     L${c.line}: ${move}  "${c.text}"${tag}`);
   }
+  if (r.frontMatterTitle) {
+    console.log(
+      '     ℹ️  The front matter title counts as the H1, so body headings start at H2.',
+    );
+  }
   if (r.clamped > 0) {
     console.log(`     ⚠️  ${r.clamped} heading(s) clamped at H6 (max depth).`);
   }
@@ -526,23 +692,34 @@ function main() {
   const forcedH2 = loadH2Rules(args.h2Config);
 
   const results = [];
-  let hadError = false;
+  const failed = { read: 0, write: 0 };
   for (const file of args.files) {
     try {
       results.push(processFile(file, forcedH2));
     } catch (err) {
       console.error(`❌ ${file}: ${err.message}`);
-      hadError = true;
+      failed.read += 1;
     }
   }
-
-  const changed = results.filter((r) => r.changed);
 
   // Apply writes before producing any output, so both --json and the human
   // report reflect what is now on disk - not just what would change.
   if (args.write) {
-    for (const r of changed) writeFileSync(r.path, r.newContent);
+    for (const r of results.filter((entry) => entry.changed)) {
+      try {
+        writeFileSync(r.path, r.newContent);
+      } catch (err) {
+        console.error(`❌ ${r.path}: cannot write the file (${err.message})`);
+        results.splice(results.indexOf(r), 1);
+        failed.write += 1;
+      }
+    }
   }
+  const changed = results.filter((r) => r.changed);
+  const hadError = failed.read + failed.write > 0;
+  // Set the exit code instead of calling process.exit(), which would cut off
+  // output that a pipe has not read yet.
+  process.exitCode = hadError ? 2 : !args.write && changed.length > 0 ? 1 : 0;
 
   if (args.json) {
     console.log(
@@ -550,6 +727,7 @@ function main() {
         results.map((r) => ({
           path: r.path,
           changed: r.changed,
+          frontMatterTitle: r.frontMatterTitle,
           setextConversions: r.setextConversions,
           levelChanges: r.levelChanges,
           clamped: r.clamped,
@@ -558,34 +736,30 @@ function main() {
         2,
       ),
     );
-    process.exit(hadError ? 2 : !args.write && changed.length > 0 ? 1 : 0);
+    return;
   }
 
   for (const r of results) reportFile(r);
   console.log('');
-  if (hadError) {
-    console.log(
-      `❌ ${args.files.length - results.length} file(s) could not be read.`,
-    );
+  if (failed.read > 0) {
+    console.log(`❌ ${failed.read} file(s) could not be read.`);
+  }
+  if (failed.write > 0) {
+    console.log(`❌ ${failed.write} file(s) could not be written.`);
   }
   if (args.write) {
     console.log(
       `✅ Wrote ${changed.length} file(s); ${results.length - changed.length} already clean.`,
     );
-    process.exit(hadError ? 2 : 0);
-  }
-  if (changed.length > 0) {
+  } else if (changed.length > 0) {
     console.log(
       `⚠️  ${changed.length} of ${results.length} file(s) need fixing. Re-run with --write to apply.`,
     );
-    process.exit(hadError ? 2 : 1);
-  }
-  if (results.length > 0) {
+  } else if (results.length > 0) {
     console.log(
       `✅ All ${results.length} file(s) already have a clean hierarchy.`,
     );
   }
-  process.exit(hadError ? 2 : 0);
 }
 
 main();
