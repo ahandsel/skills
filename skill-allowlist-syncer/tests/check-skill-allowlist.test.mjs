@@ -4,13 +4,17 @@
 //   directory of `.`, the repo-relative and wildcard entry per script, new script entries in
 //   `permissions.ask`, promotions to `allow` that are kept, stale entries removed from either
 //   list, legacy `:*` wildcard entries rewritten in place, library modules skipped, unmanaged
-//   entries kept, and `--help`.
+//   entries kept, entries that the user added, linked skills, entries in `ask` and `deny`, invalid
+//   settings, a large report, and `--help`.
 // * Each test builds its own temporary repository and passes `--repo-root`, so no git is needed.
 // Usage:
 //   node --test '<skill-dir>/tests/*.test.mjs'
 // Output:
 // * node:test results; each test creates and removes its own temporary folder.
 // Version history:
+// * v1.3 - 2026-12-17 - Expect every `Skill(...)` entry to survive `--write`. Add cases for entries
+//   that the user added, linked skills, entries in `ask` and `deny`, invalid settings, quoted names,
+//   a folder that shares the prefix of the skills directory, and a large report in a pipe.
 // * v1.2 - 2026-12-08 - Expect the wildcard form to end in `*`, model Claude Code reading the `*`
 //   in a rule that ends in `:*` literally, and check that a legacy `:*` wildcard entry is
 //   rewritten in the list that holds it.
@@ -26,6 +30,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -356,7 +361,13 @@ test('stale script entries of both forms are removed from whichever list holds t
   );
   assert.equal(run(root, '--write').status, 0);
   const { allow, ask } = readSettings(root).permissions;
-  assert.deepEqual(allow, ['Read(./docs/**)', 'Skill(alpha)', 'Skill(beta)']);
+  // The Skill(...) entry itself is kept, because it can name a user-level skill.
+  assert.deepEqual(allow, [
+    'Read(./docs/**)',
+    'Skill(deleted-skill)',
+    'Skill(alpha)',
+    'Skill(beta)',
+  ]);
   assert.deepEqual(ask, ['Bash(git push:*)', ...ALL_SCRIPTS]);
 });
 
@@ -419,4 +430,219 @@ test('a skills directory below the root uses its path as the prefix', () => {
     'Bash(node skills/gamma/scripts/run.mjs:*)',
   ]);
   assert.match(run(root).stdout, /result:ok/);
+});
+
+const IN_SYNC_SKILLS = ['Skill(alpha)', 'Skill(beta)'];
+
+test('--write keeps every Skill entry that it did not create', () => {
+  const own = [
+    'Skill(slack:standup)',
+    'Skill(slack:*)',
+    'Skill(update-config)',
+    'Skill(update-config *)',
+    'Skill(alpha:*)',
+    'Skill(docs-*)',
+  ];
+  const root = rootSkillsRepo({ allow: own, ask: ALL_SCRIPTS });
+  const check = run(root);
+  assert.equal(check.status, 1);
+  assert.match(
+    check.stdout,
+    /⚠️ Unknown, kept in allow \(no skill folder has this name\) \(1\):\n {2}- Skill\(update-config\)\n\n/,
+  );
+  assert.doesNotMatch(check.stdout, /To remove/);
+  assert.equal(run(root, '--write').status, 0);
+  assert.deepEqual(readSettings(root).permissions.allow, [
+    ...own,
+    ...IN_SYNC_SKILLS,
+  ]);
+  // An unknown entry alone is not drift.
+  const after = run(root);
+  assert.equal(after.status, 0, after.stdout);
+  assert.match(after.stdout, /Unknown, kept in allow/);
+});
+
+test('--write keeps every script entry that it cannot prove to be stale', () => {
+  const own = [
+    'Bash(node alpha/tests/fixture.mjs:*)',
+    'Bash(node alpha/tests/gone.mjs:*)',
+    'Bash(node alpha/scripts/*.mjs:*)',
+    'Bash(node */alpha/*.mjs*)',
+    'Bash(node alpha/scripts/check.mjs --in gone.mjs:*)',
+    'Bash(node alpha/scripts/check.mjs*)',
+    'Bash(zsh alpha/scripts/gone.mjs:*)',
+    'Bash(node alpha/../scripts/gone.mjs:*)',
+    'Bash(node alpha/.cache/gone.mjs:*)',
+    'Bash(node /alpha/scripts/gone.mjs:*)',
+    'Bash(node ~/alpha/scripts/gone.mjs:*)',
+    'Bash(node alpha\\\\scripts\\\\gone.mjs:*)',
+    'Bash(node shared/gone.mjs:*)',
+    // A user-level skill can have this name, and nothing here shows that it was in this repository.
+    'Skill(my-own)',
+    'Bash(node */my-own/scripts/run.mjs*)',
+  ];
+  const root = rootSkillsRepo({ allow: own, ask: ALL_SCRIPTS });
+  mkdirSync(join(root, 'shared'));
+  const check = run(root);
+  assert.doesNotMatch(check.stdout, /To remove/);
+  assert.equal(run(root, '--write').status, 0);
+  assert.deepEqual(readSettings(root).permissions.allow, [
+    ...own,
+    ...IN_SYNC_SKILLS,
+  ]);
+});
+
+test('a skills directory below the root keeps entries outside it and for its other files', () => {
+  const own = [
+    'Bash(node skills/shared/build.mjs:*)',
+    'Bash(node skills-extra/gamma/gone.mjs:*)',
+  ];
+  const root = makeRepo(
+    {
+      'skills/gamma/SKILL.md': skillMd('gamma'),
+      'skills/shared/build.mjs': '',
+    },
+    { permissions: { allow: [...own, 'Skill(gamma)'] } },
+  );
+  const check = run(root);
+  assert.equal(check.status, 0, check.stdout);
+  assert.match(check.stdout, /other_allow: {8}2/);
+});
+
+test('a linked skill folder or script stays in sync, and a dangling link is skipped', () => {
+  const root = rootSkillsRepo({
+    allow: [...IN_SYNC_SKILLS, 'Skill(gamma)', 'Skill(dangling)'],
+    ask: [
+      ...ALL_SCRIPTS,
+      'Bash(node */gamma/scripts/run.mjs*)',
+      'Bash(node gamma/scripts/run.mjs:*)',
+      'Bash(node gamma/scripts/linked.mjs:*)',
+      'Bash(node */gamma/scripts/linked.mjs*)',
+      'Bash(node dangling/scripts/run.mjs:*)',
+    ],
+  });
+  const outside = makeRepo(
+    {
+      'gamma/SKILL.md': skillMd('gamma'),
+      'gamma/scripts/run.mjs': '',
+      'shared/linked.mjs': '',
+    },
+    {},
+  );
+  symlinkSync(join(outside, 'gamma'), join(root, 'gamma'));
+  symlinkSync(
+    join(outside, 'shared', 'linked.mjs'),
+    join(outside, 'gamma', 'scripts', 'linked.mjs'),
+  );
+  symlinkSync(join(outside, 'missing'), join(root, 'dangling'));
+  const check = run(root);
+  assert.equal(check.stderr, '');
+  assert.equal(check.status, 0, check.stdout);
+  assert.match(check.stdout, /skills_found: {7}3/);
+  assert.match(check.stdout, /script_entries: {5}10/);
+});
+
+test('an entry for a script in a linked subfolder of a skill is kept', () => {
+  // The syncer does not descend into the link, but the file is there, so the entry is not stale.
+  const own = 'Bash(node alpha/tools/run.mjs:*)';
+  const root = rootSkillsRepo({
+    allow: [own, ...IN_SYNC_SKILLS],
+    ask: ALL_SCRIPTS,
+  });
+  const outside = makeRepo({ 'tools/run.mjs': '' }, {});
+  symlinkSync(join(outside, 'tools'), join(root, 'alpha', 'tools'));
+  const check = run(root);
+  assert.equal(check.status, 0, check.stdout);
+  rmSync(join(root, 'alpha', 'tools'));
+  assert.match(
+    run(root).stdout,
+    /To remove from allow .*\(1\):\n {2}- Bash\(node alpha\/tools\/run/,
+  );
+});
+
+test('an entry that the user keeps in ask or deny is in sync and stays there', () => {
+  const root = rootSkillsRepo({
+    allow: ['Skill(alpha)'],
+    ask: ['Skill(beta)', ...ALL_SCRIPTS.filter((e) => e !== BETA_APPLY)],
+    deny: [BETA_APPLY],
+  });
+  const before = readRaw(root);
+  const check = run(root);
+  assert.equal(check.status, 0, check.stdout);
+  assert.match(check.stdout, /in ask or deny \(kept there\) \(1\)/);
+  assert.match(check.stdout, /in deny \(kept there\) \(1\)/);
+
+  // A write for other drift changes neither decision.
+  writeFileSync(join(root, 'alpha', 'scripts', 'new.mjs'), '');
+  assert.equal(run(root, '--write').status, 0);
+  const { allow, ask, deny } = readSettings(root).permissions;
+  assert.deepEqual(allow, ['Skill(alpha)']);
+  assert.equal(ask[0], 'Skill(beta)');
+  assert.ok(!ask.includes(BETA_APPLY));
+  assert.deepEqual(deny, [BETA_APPLY]);
+  assert.notEqual(readRaw(root), before);
+});
+
+test('settings with a wrong type or invalid JSON exit 2, and nothing is written', () => {
+  const root = rootSkillsRepo();
+  const path = join(root, '.claude', 'settings.json');
+  for (const [raw, message] of [
+    ['null', /expected a JSON object/],
+    ['[]', /expected a JSON object/],
+    ['{ "permissions": ', /invalid JSON/],
+    [
+      '{ "permissions": "all" , "skills": { "directory": "." } }',
+      /"permissions"/,
+    ],
+    ['{ "permissions": { "allow": "Bash(ls)" } }', /"permissions\.allow"/],
+  ]) {
+    writeFileSync(path, raw);
+    const result = run(root, '--write');
+    assert.equal(result.status, 2, raw);
+    assert.match(result.stderr, message);
+    assert.doesNotMatch(result.stderr, /\n\s+at /);
+    assert.equal(readRaw(root), raw);
+  }
+});
+
+test('--write keeps an entry that is not a string, and reads a quoted skill name', () => {
+  const odd = { note: 'kept as it is' };
+  const root = makeRepo(
+    { 'skills/gamma/SKILL.md': skillMd('"gamma-two"') },
+    { permissions: { allow: [odd, 'Read(./docs/**)'] } },
+  );
+  assert.equal(run(root, '--write').status, 0);
+  assert.deepEqual(readSettings(root).permissions.allow, [
+    odd,
+    'Read(./docs/**)',
+    'Skill(gamma-two)',
+  ]);
+});
+
+test('a large report reaches a slow reader in full', () => {
+  const files = { 'alpha/SKILL.md': skillMd('alpha') };
+  for (let i = 0; i < 1200; i += 1) files[`alpha/scripts/script-${i}.mjs`] = '';
+  const root = makeRepo(files, { skills: { directory: '.' } });
+  for (const [args, last] of [
+    [[], 'drift'],
+    [['--write'], 'written'],
+    [[], 'ok'],
+  ]) {
+    const result = spawnSync(
+      'sh',
+      [
+        '-c',
+        '"$@" | { sleep 1; cat; }',
+        'sh',
+        process.execPath,
+        SYNCER,
+        '--repo-root',
+        root,
+        ...args,
+      ],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+    );
+    assert.ok(result.stdout.length > 100000);
+    assert.ok(result.stdout.endsWith(`result:${last}\n`), last);
+  }
 });

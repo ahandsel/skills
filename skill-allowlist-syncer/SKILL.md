@@ -1,18 +1,19 @@
 ---
 name: skill-allowlist-syncer
-description: Sync the managed permission entries in `.claude/settings.json` with the repo's skill folders - a `Skill(<name>)` entry in `allow` per skill, and two `Bash(...)` entries per runnable skill script (repo-relative and wildcard), added to `ask` until a human promotes a read-only script - adding new entries and removing stale ones. Use when skills or skill scripts were added, renamed, or deleted, or to sync or check the skill allowlist. Use skill-auditor instead to review the skills themselves.
+description: Sync the managed permission entries in `.claude/settings.json` with the repo's skill folders - a `Skill(<name>)` entry in `allow` per skill, and two `Bash(...)` entries per runnable skill script (repo-relative and wildcard), added to `ask` until a human promotes a read-only script - adding new entries and removing stale script entries. Use when skills or skill scripts were added, renamed, or deleted, or to sync or check the skill allowlist. Use skill-auditor instead to review the skills themselves.
 license: MIT
 ---
 
 # Skill allowlist syncer skill
 
-Scan the repo's skills folder and reconcile `.claude/settings.json` so two managed groups of permission entries exactly match what is on disk:
+Scan the repo's skills folder and reconcile `.claude/settings.json` so two managed groups of permission entries match what is on disk:
 
 1. **Skills** - one `Skill(<name>)` entry in `permissions.allow` per `<skills-dir>/*/SKILL.md`.
 2. **Scripts** - two `Bash(...)` entries per runnable script stored within a skill folder: a repo-relative form and a wildcard form (see [Two entries per script](#two-entries-per-script)).
    A new script entry goes to `permissions.ask`, so the agent asks before it runs the script.
 
-Add entries for new skills and scripts, and remove entries for skills and scripts that no longer exist.
+Add entries for new skills and scripts, and remove script entries that are provably stale.
+Never remove a `Skill(...)` entry: one that fits no skill folder can name a user-level or built-in skill, so list it and let the user decide.
 Permission entries that belong to neither managed group (other `Bash(...)`, `Read(...)`, `WebSearch`, etc.) are never touched.
 
 
@@ -24,9 +25,33 @@ Many skill scripts rewrite files, create commits, or rewrite history, so the syn
 * An existing script entry of either form is in sync when it is in either `allow` or `ask`.
   A human can therefore promote a read-only script to `allow`, and the syncer keeps it there.
   Each form is promoted on its own: when only one form is in `allow`, the syncer adds the missing form to `ask`.
-* A stale script entry of either form is removed from whichever list holds it.
+* A script entry in `deny` is in sync too, because the user blocked the script on purpose, and it stays there.
+* A stale script entry of either form is removed from `allow` or `ask`, whichever holds it (see [What the syncer removes](#what-the-syncer-removes)).
 * A legacy wildcard entry that ends in `:*` is rewritten to end in `*` in the list that holds it, so a promotion to `allow` is kept (see [Two entries per script](#two-entries-per-script)).
-* `Skill(<name>)` entries always live in `permissions.allow`.
+* A new `Skill(<name>)` entry goes to `permissions.allow`.
+  One that the user keeps in `ask` or `deny` is in sync and stays there.
+
+
+## What the syncer removes
+
+`--write` removes a script entry only when the syncer can prove that it wrote the entry and that the entry is stale.
+Both of these must hold:
+
+* **The syncer could have written it.**
+  The runner fits the extension, and the path has no space, no extra `*`, and no dot, `tests`, or `node_modules` folder.
+* **Its script is gone or gets no entry.**
+  * In a current skill folder, the file is missing, or it is a library module.
+  * Or the whole skill folder is gone.
+    When the skills directory is the repo root, a `Skill(<folder>)` entry must still name the skill, because a missing folder there can be anything, such as `tools/`.
+    The wildcard form can also belong to a user-level skill of the same name, so it is removed only when the repo-relative form is there too.
+
+Everything else stays, and none of it counts as drift:
+
+* An entry for a file that exists, such as `Bash(node <skill>/tests/fixture.mjs:*)`.
+* An entry with arguments or a pattern, such as `Bash(node <skill>/scripts/*.mjs:*)`.
+* `Skill(<plugin>:<skill>)`, `Skill(<name>:*)`, and any other `Skill(...)` entry with `:`, `*`, or a space.
+* A plain `Skill(<name>)` entry that fits no skill folder.
+  The report lists it as unknown, because it can name a user-level skill, a built-in skill, or a skill that was deleted or renamed here.
 
 
 ## Two entries per script
@@ -89,17 +114,19 @@ node <skill-dir>/scripts/check-skill-allowlist.mjs --help
 Exit codes:
 
 * `0` - the entries are in sync (check mode) or the write succeeded.
-* `1` - drift detected in check mode (one or more `Skill(<name>)` or script `Bash(...)` entries to add or remove).
-* `2` - usage or configuration error (unknown argument, missing repo root, missing `settings.json`, invalid JSON, missing skills folder).
+* `1` - drift detected in check mode (one or more `Skill(<name>)` entries to add, or script `Bash(...)` entries to add, rewrite, or remove).
+* `2` - usage or configuration error (unknown argument, missing repo root, missing `settings.json`, invalid JSON, a setting of the wrong type, or a missing skills folder).
 
 
 ## Workflow
 
 1. **Check.**
    Run the script without `--write` from the repo root, and read the printed report.
+   When it lists unknown `Skill(<name>)` entries, show them to the user, and say that each one can name a user-level or built-in skill, or a skill that was deleted or renamed here.
+   Remove one by hand only when the user confirms that it is stale.
 2. **If `result:ok`,** stop.
    The entries already match the skills folder.
-3. **If `result:drift`,** show the user the lists of entries to add and remove (for both the Skills and Scripts groups), and point out that new script entries go to `ask`.
+3. **If `result:drift`,** show the user the lists of entries to add, rewrite, and remove, and point out that new script entries go to `ask`.
    Ask for a one-line yes or no confirmation before applying.
 4. **Apply.**
    On confirmation, rerun with `--write`.
@@ -136,7 +163,10 @@ Each section lists the entries already in sync, to add, and to remove (empty sub
 ➕ To add to allow (<count>):
   - Skill(<name>)
   ...
-➖ To remove from allow (not in current desired set: deleted or renamed) (<count>):
+✅ Already in sync in ask or deny (kept there) (<count>):
+  - Skill(<name>)
+  ...
+⚠️ Unknown, kept in allow (no skill folder has this name) (<count>):
   - Skill(<name>)
   ...
 
@@ -146,6 +176,9 @@ Each section lists the entries already in sync, to add, and to remove (empty sub
   ...
 ✅ Already in sync in ask (<count>):
   - Bash(<runner> */<skill>/<path>*)
+  - Bash(<runner> <path>:*)
+  ...
+✅ Already in sync in deny (kept there) (<count>):
   - Bash(<runner> <path>:*)
   ...
 ➕ To add to ask (<count>):
@@ -184,14 +217,11 @@ Behavior:
 * Collects desired skill entries from each immediate `<skills-dir>/*/SKILL.md`, parsing the `name:` field from YAML frontmatter.
   Falls back to the directory name when `name:` is missing or empty.
   Subdirectories without `SKILL.md` are skipped.
+  A symbolic link to a skill folder counts like the folder, and a link whose target is missing is skipped.
 * Collects desired script entries by recursively scanning each skill folder for files whose extension is in the runner map (`.mjs` -> `node`, `.zsh` -> `zsh`), skipping `node_modules`, `.git`, `tests`, dotfiles, and library modules.
   Each becomes `Bash(<runner> <repo-relative-path>:*)` and `Bash(<runner> */<skill>/<path-in-skill>*)`.
-* Recognizes managed entries: `^Skill\(([^)]+)\)$` in `permissions.allow` identifies the Skills group, and a runner-and-extension pattern, in `permissions.allow` or `permissions.ask`, identifies the Scripts group.
-  * A repo-relative entry is managed when its path is under the skills directory.
-  * When the skills directory is the repo root, a repo-relative entry is managed only when the first folder of its path is a current skill folder or is named by a `Skill(<folder>)` entry in the settings file (a skill deleted since the last sync).
-    Entries for root tooling such as `scripts/`, or for a missing folder that is not a skill such as `tools/`, stay unmanaged.
-  * A wildcard entry, ending in `*` or in the legacy `:*`, is managed by the same first-folder rule, whatever the skills directory is.
-  * Entries in neither group are always preserved untouched.
+* Recognizes managed entries: the desired entries of both groups, legacy wildcard entries whose `*` form is desired, and stale script entries as defined in [What the syncer removes](#what-the-syncer-removes).
+  Every other entry is always preserved untouched.
 * On `--write`, rebuilds `permissions.allow` by keeping every unmanaged entry in its original position, then appending the promoted script entries and the desired `Skill(<name>)` entries, each sorted case-insensitively.
   Rebuilds `permissions.ask` the same way, appending the script entries already there plus the new ones.
   A legacy wildcard entry is written back in its `*` form to the list that held it.
@@ -212,10 +242,10 @@ The script does not invoke any skills; it only edits the settings file.
   The repo-relative form always ends in `:*`, and the wildcard form always ends in `*`, never in `:*`.
 * Derive each skill name from the `name:` frontmatter field in `SKILL.md`.
   Only fall back to the directory name when the frontmatter is missing or empty.
-* Only add or remove entries that match a managed pattern: the literal `Skill(<name>)` pattern, or a script entry of either form for a skill folder.
+* Only add a `Skill(<name>)` entry or a script entry of either form for a skill folder, and only remove a script entry that fits [What the syncer removes](#what-the-syncer-removes).
   Never remove, reorder, or rewrite any other permission entry.
-* When removing a stale managed entry, remove it only if it is no longer in the current desired set - the skill was deleted or renamed in its `name:` frontmatter, the script was deleted or renamed, or the file is a library module.
+* Never remove a `Skill(...)` entry without the user's confirmation, also when its skill was deleted or renamed here.
 * Never generate a Bash entry for a plain `.js` file; only the extensions in the runner map are runnable scripts.
 * Do not modify any other key in `settings.json` (for example, `$schema`, `skills`, `env`, `hooks`).
-* If `.claude/settings.json` exists but is not valid JSON, the script exits with code 2; stop and ask the user to fix it before proceeding.
+* If `.claude/settings.json` exists but is not valid JSON, or holds a value of the wrong type, the script exits with code 2 and writes nothing; stop and ask the user to fix it before proceeding.
 * Do not invoke any of the skills or scripts being granted; this skill only edits the settings file.
