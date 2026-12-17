@@ -1425,6 +1425,44 @@ test('plan reads a status over 1 MB, and a slow reader gets every error', () => 
   assert.match(piped, /failed with 1400 error\(s\)/);
 });
 
+test('a slow reader gets every message error, and nothing is committed', () => {
+  const root = makeFixtureRepo({ 'page.md': 'base\n' });
+  git(root, 'config', 'core.hooksPath', '/dev/null');
+  writeFiles(root, { 'page.md': 'changed\n' });
+  const count = 2000;
+  const stray = Array.from(
+    { length: count },
+    (_, i) => `This line ${i} is not a bullet`,
+  ).join('\n');
+  const drafts = makeFixtureDir({
+    'message.md': `Title: 📝 Update the page\n\nMessage:\n- Update it\n${stray}\n`,
+  });
+  const file = join(drafts, 'message.md');
+  const head = git(root, 'rev-parse', 'HEAD');
+  for (const [script, ...args] of [
+    ['validate-commit-message.mjs', '--file', file],
+    ['apply-commit.mjs', '--files', 'page.md', '--message-file', file],
+  ]) {
+    assert.equal(runScript(root, script, ...args).status, 1, script);
+    const piped = spawnSync(
+      'sh',
+      [
+        '-c',
+        '"$@" 2>&1 | { sleep 1; cat; }',
+        'sh',
+        process.execPath,
+        join(SCRIPTS_DIR, script),
+        ...args,
+      ],
+      { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+    ).stdout;
+    assert.ok(piped.length > 65536, script);
+    assert.ok(piped.includes(`This line ${count - 1} is not`), script);
+  }
+  assert.equal(git(root, 'rev-parse', 'HEAD'), head);
+  assert.equal(git(root, 'status', '--porcelain'), ' M page.md\n');
+});
+
 test('a rename that git add -N recorded makes a complete plan', () => {
   const body = 'one\ntwo\nthree\nfour\n';
   const root = makeFixtureRepo({ 'old.md': body });

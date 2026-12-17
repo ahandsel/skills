@@ -15,6 +15,7 @@
 // * Prints validation errors on stderr when checks fail.
 // * Exit codes: 0 pass, 1 validation failure, 2 invalid arguments.
 // Version history:
+// * v1.4 - 2026-12-17 - Set the exit code instead of calling process.exit(), which cut a long error list in a pipe at 64 KB on macOS.
 // * v1.3 - 2026-12-17 - Accept a "Trailers:" section whose lines all have the form "Token: value", and reject every second emoji in the title.
 // * v1.2 - 2026-12-02 - Added to repo.
 
@@ -99,7 +100,7 @@ function main() {
 
   if (errors.length === 0) {
     console.error('✅ Commit message passes style checks.');
-    process.exit(0);
+    return;
   }
 
   if (options.json) {
@@ -109,7 +110,8 @@ function main() {
       console.error(`❌ ${error}`);
     }
   }
-  process.exit(1);
+  // Not process.exit(), which would drop the part of a piped list that is not written yet.
+  process.exitCode = 1;
 }
 
 main();

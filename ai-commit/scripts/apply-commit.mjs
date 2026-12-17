@@ -51,6 +51,7 @@
 //   including a flag value that is missing or starts with -, or a reword
 //   target that is or may be pushed, without --allow-pushed.
 // Version history:
+// * v1.12 - 2026-12-17 - Print every message error through a pipe before stopping, instead of only the first 64 KB on macOS.
 // * v1.11 - 2026-12-17 - Refuse a new commit during a merge, rebase, cherry-pick, or revert, with unresolved conflicts, or for a partly staged file, and add --staged.
 //   Keep the trailers of a reworded commit.
 //   Refuse a reword when the upstream of the branch is not tracked here, so the commit may be pushed.
@@ -295,6 +296,9 @@ function assertNotPushed(hash, allowPushed) {
   );
 }
 
+// Returns null for an invalid message, after it printed every error and set the exit code.
+// The caller must then stop.
+// It does not call fail(), because process.exit() would drop the part of a piped list that is not written yet.
 function validateMessageFile(path, skipValidate) {
   const { title, bullets, strayLines, trailers } = readMessageFile(path);
   if (skipValidate) {
@@ -311,7 +315,9 @@ function validateMessageFile(path, skipValidate) {
     for (const error of errors) {
       console.error(`❌ ${error}`);
     }
-    fail(1, `Message file ${path} failed validation.`);
+    console.error(`❌ Message file ${path} failed validation.`);
+    process.exitCode = 1;
+    return null;
   }
   return { title, bullets, trailers };
 }
@@ -591,6 +597,7 @@ function rewordUnpushed(messagesDir, skipValidate) {
       continue;
     }
     const message = validateMessageFile(messagePath, skipValidate);
+    if (!message) return null;
     targets.push({
       shortHash,
       positionFromHead: total - 1 - index,
@@ -623,10 +630,9 @@ function main() {
   ensureGitRepo();
 
   if (options.rewordUnpushed) {
-    const { reworded, total } = rewordUnpushed(
-      options.messagesDir,
-      options.skipValidate,
-    );
+    const result = rewordUnpushed(options.messagesDir, options.skipValidate);
+    if (!result) return;
+    const { reworded, total } = result;
     console.error(`✅ Reworded ${reworded} of ${total} unpushed commit(s).`);
     return;
   }
@@ -635,6 +641,7 @@ function main() {
     options.messageFile,
     options.skipValidate,
   );
+  if (!message) return;
 
   if (options.rewordHead) {
     assertChecksPass(runPrerequisiteChecks('HEAD'));
