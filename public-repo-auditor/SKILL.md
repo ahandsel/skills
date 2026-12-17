@@ -83,16 +83,22 @@ Pause at each checkpoint and wait for the owner before you continue.
    The script lists every tracked file and every untracked file that git does not ignore, because each of them can be published.
    It scans them all, including files under build and dependency folders such as `dist/`, `build/`, `out/`, `target/`, `vendor/`, `.next/`, and `node_modules/`.
    * Lockfiles, such as `pnpm-lock.yaml`, get the term, email, and IP checks, but not the secret checks, because their integrity hashes look like secrets.
+     A password or a token in a URL is still reported there.
    * The config file is never opened.
      It is listed only when git tracks it or does not ignore it, and then it becomes a `high` finding.
    * It skips every path in `EXTRA_SKIP_PATHS`, which is the owner's way to leave a folder out on purpose.
    * It skips OS noise such as `.DS_Store`, symbolic links, files over 5 MB, and binary or opaque files such as images, recordings, PDFs, archives, and office documents.
      It lists them under Skipped but does not open them.
+   * It lists a tracked file that is deleted on disk, or that it cannot read, under Skipped.
+     A deleted file is still in the last commit, so a push publishes it until the deletion is committed.
    * Git never lists its own internals (`.git/`).
 3. When the scan finds nothing but skipped some files, it still exits `0`, and its last line counts the files that were not scanned.
    Never report the repository as clean while the Skipped list holds files the owner has not reviewed.
-4. Read these files first to understand the project: `README.md`, `AGENTS.md`, `CLAUDE.md`, `package.json`, the other top-level `*.md` files, and any `LICENSE` or `CHANGELOG.md`.
-5. Note the primary language, framework, and apparent audience.
+4. Read the lines above the last one, and carry them into the final report.
+   One says that Git history was not scanned, because an earlier commit can still hold text and files that are gone from the working tree.
+   The other counts the tracked files with uncommitted changes, because the scan reads the disk and a push publishes the committed version.
+5. Read these files first to understand the project: `README.md`, `AGENTS.md`, `CLAUDE.md`, `package.json`, the other top-level `*.md` files, and any `LICENSE` or `CHANGELOG.md`.
+6. Note the primary language, framework, and apparent audience.
 
 
 ### Phase 2 - Determine the repository purpose
@@ -205,12 +211,15 @@ Write a report with these sections:
 4. **Unresolved items:** each `unsure` row, with a suggested next question.
 5. **Follow-up actions:** for example, rotate a leaked credential, scrub git history, audit related repositories, update the public `README.md`, add a `LICENSE` if one is missing, add `.gitignore` entries that prevent future leaks, and ignore the config file when it lists sensitive terms.
 6. **Skipped paths:** the Skipped section from the scan, including every binary file, so the owner knows what to review by hand.
+7. **Not covered:** state plainly that Git history was not scanned, and that a push publishes every earlier commit with it.
+   When the repository has earlier commits, recommend a history scan with a dedicated tool, or a fresh repository with one new commit.
+   Name the [detector limits](#detector-limits) that matter for this repository.
 
 
 ## Constraints
 
 * Audit only the current working tree.
-  Do not inspect git history.
+  Do not inspect git history, and never let a clean scan read as a clean history.
 * Do not modify, rename, or delete any file before the owner returns the edited decision table at Checkpoint 2.
 * Do not run git commands that change state, such as `commit`, `push`, `reset`, or `filter-repo`.
 * Do not exfiltrate, summarize, or quote suspicious content outside the audit report.
@@ -226,7 +235,7 @@ Write a report with these sections:
 * Use straight quotes, no contractions, the Oxford comma, and plain hyphens (never en dashes or em dashes).
 * Keep each sentence on one line.
 * Reference files with paths relative to the repository root.
-* Redact secrets in every snippet to the first four and last two characters.
+* Redact secrets in every snippet to the first four and last two characters, or fully when the value is short.
 
 
 ## Bundled resources
@@ -244,16 +253,36 @@ Runs the deterministic part of Phases 1 and 3, and prints the Phase 4 table with
   A space inside a term matches any run of whitespace, `_`, and `-`, or nothing, so `Project Hydra` matches `project-hydra`, `project_hydra`, and `projectHydra`.
   Terms in other scripts, such as Japanese, match as plain substrings.
   The longest term wins, so `Project Atlas` is reported instead of the `Atlas` inside it.
-* Flags likely secrets (private key blocks, AWS access key IDs, GitHub, Slack, and `sk-` tokens, Stripe-style `sk_live_` and `sk_test_` keys, npm auth tokens, and quoted or unquoted credential assignments such as `password: value` or `db_password=value`).
-  It skips values that look like placeholders or references, such as `<your-key>`, `changeme`, `${VAR}`, `${{ secrets.X }}`, or `process.env.X`.
-  AWS, GitHub, Slack, and Stripe-style tokens have a fixed format, so they are reported even without a digit, unless they hold a placeholder marker such as `EXAMPLE`.
-  Lockfiles skip the secret checks.
-* Flags `.env` files, key and certificate files, credential stores, a tracked or unignored audit config file, shell history files, notes folders, draft and TODO files, email addresses, and private IPv4 addresses.
-* Ends with a line that counts the findings and the files that were not scanned.
-  The `--json` output carries that count as `notScannedFiles`.
+  A term with a space in it also matches when it wraps onto the next line.
+* Flags likely secrets and redacts them in every snippet:
+  * Private key blocks, including key material on the same line as the header.
+  * Tokens with a fixed format: AWS access key IDs, GitHub, GitLab, Slack, Google, npm, SendGrid, Hugging Face, and Stripe-style tokens, Slack webhook URLs, and JSON Web Tokens.
+    They are reported even without a digit, unless they hold a placeholder marker such as `EXAMPLE`.
+  * `sk-` keys, npm `_authToken` values, and `Authorization` header values.
+  * Passwords and long tokens in a URL, such as `scheme://user:<password>@host`.
+  * Credential assignments, quoted or not, anywhere in a line: `password: value`, `db_password=value`, `DB_PASS=value`, `--password=value`, `ENV API_TOKEN=value`, `password := "value"`, `<password>value</password>`, escaped JSON, and a literal fallback such as `process.env.DB_PASSWORD || "value"`.
+* Rates a strong match `high`, and a weak one `medium` or `low`, such as a password with no digit, a passphrase with spaces, or a random value that contains a word such as `sample`.
+* Skips values that look like placeholders or references, such as `<your-key>`, `changeme`, `${VAR}`, `${{ secrets.X }}`, or `process.env.X`.
+* Flags `.env` files and variants such as `.envrc` and `prod.env`, key, certificate, and password store files, credential files such as `.pypirc` and `service-account.json`, Terraform state and variables files, `.npmrc`, a tracked or unignored audit config file, shell history files, notes folders, draft and TODO files, email addresses, and private IPv4 addresses.
+* Ends with a line on Git history, and a line that counts the findings and the files that were not scanned.
+  The `--json` output carries the first under `git` and the count as `notScannedFiles`.
 * Writes nothing, except `--init`, which creates the starter config file and any missing parent folder.
 
 Run `node <skill-dir>/scripts/scan-repo.mjs --help` for every option.
+
+
+#### Detector limits
+
+The detectors are heuristics, so no rows from them does not mean that no secret is there.
+They do not cover these cases, so look for them by hand in Phase 3:
+
+* Anything in Git history, in the committed version of a file with uncommitted changes, or in a skipped file.
+* A secret with no known format and no credential name next to it, such as an AWS secret access key alone in a sentence, or a recovery code.
+* A credential under a name that does not say so, such as `PIN=`, `dsn=`, `salt=`, or a Japanese label.
+* A token or key without a digit under a name such as `apiToken`, unless it is at least 24 characters with mixed letter case, and any quoted or unquoted password shorter than 6 characters.
+* A value on a different line from its name, such as a YAML block scalar, or a value that code joins from parts or encodes.
+* A password as a separate argument, such as `--password value` or `-p value`.
+* Tokens of services that are not listed above, when no credential name is next to them.
 
 
 ### references/config-file.md

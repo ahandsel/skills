@@ -13,6 +13,7 @@ This keeps the lists out of the chat history, and under local-only control when 
 * **Lists:** comma-separated values.
   Quote the whole value when any item contains spaces, such as `KEY="alpha, beta gamma, delta"`.
   Items are trimmed, deduplicated, and matched without case sensitivity.
+  When a list key is set twice, the lists are joined, and the report notes the key and the line.
   An item cannot contain a comma.
 * **Bootstrap:** `node <skill-dir>/scripts/scan-repo.mjs --init` writes a starter file with every key present and empty.
   It creates a missing parent folder, refuses to overwrite an existing file, and warns when git does not ignore the new file.
@@ -46,6 +47,7 @@ The scan reports an unrecognized key or a malformed line as a note that names th
   An uppercase-to-uppercase change is not a boundary, so `Atlas` does not match the start of `ATLASClient` either.
 * A term edge that is not a letter or digit, such as the `.` in `.internal`, is always on a boundary.
 * Each space inside a term matches any run of whitespace, underscores, and hyphens, or nothing.
+  It also matches one line break, with the comment, quote, or list marker that starts the next line.
   So `Project Hydra` matches `Project Hydra`, `project-hydra`, `project_hydra`, `PROJECT_HYDRA`, `projectHydra`, and `projecthydra`.
 * Terms match file and folder names as well as file content, so a folder such as `project-atlas/` is flagged once, even when its files never mention the term.
 * A term with other characters, such as a Japanese term, matches as a plain substring.
