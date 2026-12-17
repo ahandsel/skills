@@ -149,7 +149,7 @@ The block is the only guard that makes npm fail in this pnpm-only repository.
 
 * **Title** - One H1 that states the fact, decision, or open question directly.
 * **Type** - Exactly one category, in title case, matching the filename prefix.
-* **Added** - An ISO 8601 date, such as `2026-08-28`.
+* **Added** - A real ISO 8601 date, such as `2026-08-28`.
 * **Source** - Specific: a file, section, key, ticket, pull request, or "owner decision" with the session date.
 * **Body** - The action or rule first, then only the rationale an agent needs to apply it correctly.
   Name rejected alternatives and exceptions explicitly.
@@ -181,8 +181,9 @@ Symlinks do not resolve in the GitHub web interface, so also give the upstream r
 
 ## Verification
 
-* `node <skill-dir>/scripts/check-memory-index.mjs <memory-dir>` reports files missing from the index, index entries without files, broken relative links, filenames without an allowed prefix, files missing the `Type`, `Added`, or `Source` items, and a memory file that is a symbolic link to a missing target.
+* `node <skill-dir>/scripts/check-memory-index.mjs <memory-dir>` reports files missing from the index, index entries without files, broken relative links, filenames without an allowed prefix, files missing the `Type`, `Added`, or `Source` items, a `Type` that does not match the filename prefix, an `Added` date that does not exist, and a memory file that is a symbolic link to a missing target.
   It reads index links in the plain form `[Title](file.md)`, the angle-bracket form `[Title](<file.md>)`, and the reference style, with or without a link title.
+  It ignores links and list items inside code and HTML comments, because they are examples.
   It exits with code 1 when it finds a problem, and with code 2 on a usage error or a missing index.
   Run it with `--help` for every option.
 * Pass `--prefixes auditing,styling,tooling,wording,workflow` to override the allowed prefixes.

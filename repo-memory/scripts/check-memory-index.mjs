@@ -6,10 +6,12 @@
 // * Reports memory files missing from the index, broken relative links in the index (including
 //   entries whose file is gone), filenames without an allowed category prefix or not in
 //   kebab-case, files that use YAML frontmatter, files missing the `Type`, `Added`, or `Source`
-//   list items, an `Added` value that is not an ISO 8601 date, a stray memory/README.md, and a
-//   memory file that is a symbolic link to a missing target.
+//   list items, a `Type` that does not match the filename prefix, an `Added` value that is not a
+//   real ISO 8601 date, a stray memory/README.md, and a memory file that is a symbolic link to a
+//   missing target.
 // * Index links may use a plain or an angle-bracket destination (`[A](<file.md>)`), with or without
-//   a link title, inline or reference style.
+//   a link title, inline or reference style. A link inside a code block, a code span, or an HTML
+//   comment is an example, so it does not count.
 // * Memory files are the top-level `.md` files in the folder, except MEMORY.md and README.md.
 //   Symlinked folders (shared memory from another repository) are skipped.
 // * Read-only: it never edits the index or the memory files.
@@ -25,6 +27,9 @@
 // * Exit codes: 0 = no problems, 1 = problems found, 2 = usage error or missing index.
 //
 // Version history:
+// * v1.3 - 2026-12-17 - Report an `Added` date that does not exist, such as 2026-99-99, and a `Type`
+//                       that does not match the filename prefix. Ignore links and list items inside
+//                       code and HTML comments. Print the whole report through a pipe.
 // * v1.2 - 2026-12-08 - Report a dangling .md symlink as a ❌ problem instead of crashing, and
 //                       resolve angle-bracket link destinations and links with a title.
 // * v1.1 - 2026-12-08 - Add --help, this notes section, and status emojis, accept
@@ -56,7 +61,8 @@ function printUsage() {
       '',
       'Check that a repository memory folder and its MEMORY.md index agree: every memory',
       'file is indexed, every index link resolves, filenames carry an allowed category',
-      'prefix, and every file has the Type, Added, and Source list items.',
+      'prefix, and every file has the Type, Added, and Source list items, with a Type that',
+      'matches the prefix and a real date. Code and HTML comments are ignored.',
       '',
       'Arguments:',
       '  <memory-dir>         The memory folder that holds MEMORY.md, such as memory/.',
@@ -128,8 +134,41 @@ if (!existsSync(indexPath)) {
   process.exit(2);
 }
 
+// Blank out fenced code blocks and HTML comments, which hold examples. A fence that never closes
+// runs to the end of the file, as it does in Markdown.
+function withoutExamples(text) {
+  let fence = null;
+  const lines = text.split(/\r?\n/).map((line) => {
+    const marker = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      const closes = marker?.[1].startsWith(fence) && marker[2].trim() === '';
+      if (closes) fence = null;
+      return '';
+    }
+    // The info string of a backtick fence holds no backtick, or it is a code span.
+    if (marker && !(marker[1][0] === '`' && marker[2].includes('`'))) {
+      fence = marker[1];
+      return '';
+    }
+    return line;
+  });
+  return lines.join('\n').replace(/<!--[\s\S]*?-->/g, '');
+}
+
+const withoutCodeSpans = (text) =>
+  text.replace(/(?<!`)(`+)(?!`)(?:.*?[^`])\1(?!`)/g, '');
+
+// True for a date that exists, so 2026-02-30 and 2026-99-99 are false.
+function isRealDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().startsWith(value);
+}
+
 const problems = [];
-const index = readFileSync(indexPath, 'utf8');
+const index = withoutCodeSpans(
+  withoutExamples(readFileSync(indexPath, 'utf8')),
+);
 
 // True when the entry is a regular file, following symlinks. A symlink whose target is missing, or
 // any entry that cannot be read, is reported as a problem instead of crashing the check.
@@ -194,16 +233,24 @@ for (const name of files) {
       `Filename lacks an allowed prefix or is not kebab-case: ${name}`,
     );
 
-  const text = readFileSync(join(memoryDir, name), 'utf8');
-  if (text.startsWith('---'))
+  const raw = readFileSync(join(memoryDir, name), 'utf8');
+  if (raw.startsWith('---'))
     problems.push(`Uses YAML frontmatter instead of list items: ${name}`);
+  const text = withoutExamples(raw);
   for (const key of ['Type', 'Added', 'Source']) {
     if (!new RegExp(`^\\* ${key}: \\S`, 'm').test(text))
       problems.push(`Missing "${key}" item: ${name}`);
   }
   const added = text.match(/^\* Added: (\S+)/m)?.[1];
-  if (added && !/^\d{4}-\d{2}-\d{2}$/.test(added))
-    problems.push(`"Added" is not an ISO 8601 date: ${name}`);
+  if (added && !isRealDate(added))
+    problems.push(`"Added" is not a real ISO 8601 date: ${name}`);
+  // The type is the filename prefix in title case.
+  const prefix = name.match(prefixPattern)?.[1];
+  const type = text.match(/^\* Type: (.*\S)/m)?.[1];
+  if (prefix && type && type.toLowerCase().replace(/\s+/g, '-') !== prefix)
+    problems.push(
+      `"Type" is ${type}, but the filename prefix is ${prefix}: ${name}`,
+    );
 }
 
 if (existsSync(join(memoryDir, 'README.md'))) {
@@ -217,5 +264,6 @@ if (problems.length === 0) {
 } else {
   console.log(problems.map((p) => `❌ ${p}`).join('\n'));
   console.log(`\n❌ ${problems.length} problem(s) found in ${memoryDir}`);
-  process.exit(1);
+  // Not process.exit(), which can cut off a large report in a pipe.
+  process.exitCode = 1;
 }

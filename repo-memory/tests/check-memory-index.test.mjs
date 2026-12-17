@@ -2,12 +2,16 @@
 // General notes:
 // * Purpose: Fixture tests for check-memory-index.mjs: --help, a missing --prefixes value, an
 //   unknown argument, a missing index, a memory folder that matches its index, a drifted index, a
-//   dangling .md symlink, and angle-bracket link destinations.
+//   dangling .md symlink, angle-bracket link destinations, examples in code and comments, dates,
+//   types, missing list items, a stray README.md, and a large report.
 // Usage:
 //   node --test '<skill-dir>/tests/*.test.mjs'
 // Output:
 // * node:test results; each test creates and removes its own temporary memory folder.
 // Version history:
+// * v1.2 - 2026-12-17 - Cover dates that do not exist, a type that does not match the prefix, links
+//                       and items in code and HTML comments, each missing list item, a stray
+//                       README.md, and a large report in a pipe.
 // * v1.1 - 2026-12-08 - Cover a dangling .md symlink, angle-bracket link destinations, and link
 //                       titles.
 // * v1.0 - 2026-12-08 - Initial release.
@@ -188,4 +192,129 @@ test('angle-bracket destinations and link titles resolve', () => {
     run(broken).stdout,
     /❌ Broken link in MEMORY\.md: tooling-gone\.md/,
   );
+});
+
+test('an Added value must be a date that exists', () => {
+  const name = 'tooling-use-pnpm.md';
+  const check = (added) =>
+    run(
+      makeMemoryDir({
+        'MEMORY.md': `* [Use pnpm](${name}) - One manager.\n`,
+        [name]: memoryFile('Use pnpm', 'Tooling').replace('2026-12-08', added),
+      }),
+    );
+  for (const bad of ['2026-99-99', '2026-02-30', '12/08/2026', 'yesterday']) {
+    const result = check(bad);
+    assert.equal(result.status, 1, bad);
+    assert.match(
+      result.stdout,
+      /❌ "Added" is not a real ISO 8601 date: tooling-use-pnpm\.md/,
+    );
+  }
+  for (const good of ['2028-02-29', '2026-12-31'])
+    assert.equal(check(good).status, 0, good);
+});
+
+test('a link inside code or an HTML comment does not index a file', () => {
+  const link = '[Use pnpm](tooling-use-pnpm.md)';
+  const gone = '[Gone](tooling-gone.md)';
+  const files = { 'tooling-use-pnpm.md': memoryFile('Use pnpm', 'Tooling') };
+  const examples = {
+    'a fence': `\`\`\`markdown\n* ${link}\n* ${gone}\n\`\`\`\n`,
+    'a longer fence': `~~~~\n~~~\n* ${link}\n* ${gone}\n~~~~\n`,
+    'a fence that never closes': `\`\`\`\n* ${link}\n* ${gone}\n`,
+    'a code span': `Write \`${link}\` or \`\`${gone}\`\`.\n`,
+    'an HTML comment': `<!--\n* ${link}\n* ${gone}\n-->\n`,
+  };
+  for (const [label, index] of Object.entries(examples)) {
+    const { status, stdout } = run(
+      makeMemoryDir({ ...files, 'MEMORY.md': index }),
+    );
+    assert.equal(status, 1, label);
+    assert.match(stdout, /❌ Not in index: tooling-use-pnpm\.md/, label);
+    assert.doesNotMatch(stdout, /tooling-gone/, label);
+    // A real link after the example still counts.
+    if (label === 'a fence that never closes') continue;
+    const both = run(
+      makeMemoryDir({ ...files, 'MEMORY.md': `${index}\n* ${link} - Rule.\n` }),
+    );
+    assert.equal(both.status, 0, `${label}: ${both.stdout}`);
+  }
+  const titled = run(
+    makeMemoryDir({
+      ...files,
+      'MEMORY.md': '* [Use `pnpm`](tooling-use-pnpm.md) - One manager.\n',
+    }),
+  );
+  assert.equal(titled.status, 0, titled.stdout);
+});
+
+test('each missing list item is reported, also when only an example holds it', () => {
+  const name = 'tooling-use-pnpm.md';
+  const full = memoryFile('Use pnpm', 'Tooling');
+  for (const key of ['Type', 'Added', 'Source']) {
+    const item = full.split('\n').find((line) => line.startsWith(`* ${key}:`));
+    for (const content of [
+      full.replace(`${item}\n`, ''),
+      full.replace(item, `\`\`\`\n${item}\n\`\`\``),
+    ]) {
+      const { status, stdout } = run(
+        makeMemoryDir({
+          'MEMORY.md': `* [Use pnpm](${name}) - One manager.\n`,
+          [name]: content,
+        }),
+      );
+      assert.equal(status, 1);
+      assert.match(stdout, new RegExp(`❌ Missing "${key}" item: ${name}`));
+      assert.match(stdout, /❌ 1 problem\(s\) found/);
+    }
+  }
+});
+
+test('a type that does not match the filename prefix is reported', () => {
+  const dir = makeMemoryDir({
+    'MEMORY.md': INDEX,
+    'tooling-use-pnpm.md': memoryFile('Use pnpm', 'Wording'),
+    'wording-sign-in.md': memoryFile('Say sign in', 'Wording'),
+  });
+  const result = run(dir);
+  assert.equal(result.status, 1);
+  assert.match(
+    result.stdout,
+    /❌ "Type" is Wording, but the filename prefix is tooling: tooling-use-pnpm\.md/,
+  );
+  assert.match(result.stdout, /❌ 1 problem\(s\) found/);
+
+  const custom = makeMemoryDir({
+    'MEMORY.md': '* [Use REST](api-design-use-rest.md) - One style.\n',
+    'api-design-use-rest.md': memoryFile('Use REST', 'API design'),
+  });
+  assert.equal(run(custom, '--prefixes', 'api-design').status, 0);
+});
+
+test('a README.md in the memory folder is reported', () => {
+  const dir = makeMemoryDir({
+    'MEMORY.md': INDEX,
+    'README.md': '# Memory\n',
+    'tooling-use-pnpm.md': memoryFile('Use pnpm', 'Tooling'),
+    'wording-sign-in.md': memoryFile('Say sign in', 'Wording'),
+  });
+  const result = run(dir);
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /❌ memory\/README\.md exists/);
+});
+
+test('a large report reaches a slow reader in full', () => {
+  const links = Array.from(
+    { length: 4000 },
+    (_, i) => `* [Gone ${i}](tooling-${'gone-'.repeat(6)}${i}.md) - Missing.`,
+  );
+  const dir = makeMemoryDir({ 'MEMORY.md': `${links.join('\n')}\n` });
+  const result = spawnSync(
+    'sh',
+    ['-c', '"$@" | { sleep 1; cat; }', 'sh', process.execPath, CHECKER, dir],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  );
+  assert.ok(result.stdout.length > 200000);
+  assert.match(result.stdout, /❌ 4000 problem\(s\) found in .*\n$/);
 });
