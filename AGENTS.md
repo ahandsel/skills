@@ -28,10 +28,11 @@ Each top-level folder that holds a `SKILL.md` file is one skill.
 .claude/                Claude Code setup (see "Claude Code setup")
 .github/workflows/      CI workflows (lint and test)
 .vscode/                Editor settings for the lint tooling
+prompts/                Standalone prompts, such as ChatGPT or Claude project instructions, not a skill
 scripts/                Repository tooling, not a skill
 ```
 
-* `scripts/`, `node_modules/`, and dot folders are not skills, so do not use those names for a skill folder.
+* `prompts/`, `scripts/`, `node_modules/`, and dot folders are not skills, so do not use those names for a skill folder.
 
 
 ## Claude Code setup
