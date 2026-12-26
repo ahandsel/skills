@@ -21,7 +21,7 @@ imported: 2026-12-24
 
 ## Description
 
-One pattern, `<domain>-<verb>-<object>`, can replace the mix of naming patterns that the 40 skills use today. It renames 36 skills and keeps 4. This is a proposal, and nothing has been renamed yet.
+One pattern, `<domain>-<verb>-<object>`, can replace the mix of naming patterns that the 41 skills use today. It renames 37 skills and keeps 4. This is a proposal, and nothing has been renamed yet.
 
 
 ### To review
@@ -81,6 +81,7 @@ One pattern, `<domain>-<verb>-<object>`, can replace the mix of naming patterns 
 | `docs`     | `vitepress-include-lint`   | `docs-check-includes`    | Plain verb, and `check` replaces `lint` everywhere (see below) |
 | `ja`       | `ja-polisher`              | `ja-polish`              | Plain verb                                                     |
 | `ja`       | `ja-ux-copy-writer`        | `ja-write-copy`          | Plain verb, and `copy` already means UX copy                   |
+| `ja`       | `ja-writing-guard`         | `ja-write`               | Plain verb, and UI strings stay with `ja-write-copy`           |
 | `ux`       | `ux-copy-reviewer`         | `ux-polish-copy`         | It edits the copy, and does not only review it                 |
 | `figma`    | `pull-figma-csv`           | `figma-pull-csv`         | Domain first                                                   |
 | `figma`    | `pull-figma-md`            | `figma-pull-md`          | Domain first                                                   |
@@ -100,8 +101,8 @@ One pattern, `<domain>-<verb>-<object>`, can replace the mix of naming patterns 
 | `table`    | `table-converter`          | `table-convert`          | Plain verb                                                     |
 | `calendar` | `calendar-event-generator` | `calendar-create-events` | Plain verb                                                     |
 
-All 40 names are valid under the Agent Skills format and unique.
-The average length drops from 15.8 to 14.0 characters, and the longest name drops from 24 to 22.
+All 41 names are valid under the Agent Skills format and unique.
+The average length drops from 15.8 to 13.9 characters, and the longest name drops from 24 to 22.
 
 `docs-check-includes` drops `vitepress`, which is the strongest search word for this skill.
 Codex CLI lists only skill names by default, so the description must keep naming VitePress, and the trade-off is accepted for a shorter, domain-first name.
@@ -139,7 +140,7 @@ Each verb keeps one meaning in every domain.
 | `check`    | Test against fixed rules                                                                                                           |
 | `fix`      | Repair a known problem                                                                                                             |
 | `sync`     | Bring two things back in line                                                                                                      |
-| `polish`   | Correct the wording and style, and keep the meaning; `ja-polish` also covers a readability pass, because one skill serves Japanese |
+| `polish`   | Correct the wording and style, and keep the meaning; `ja-polish` also covers a readability pass, so `ja` needs no `simplify` skill |
 | `simplify` | Rewrite in plain language, which can change the structure                                                                          |
 | `convert`  | Change the format, and keep the content                                                                                            |
 | `label`    | Give raw links readable text                                                                                                       |
@@ -159,16 +160,17 @@ Each verb keeps one meaning in every domain.
 
 * **Installed copies keep the old names.** Replace the old folder when you update a copy, so that both names do not stay side by side.
 * **One old name must stay in the code.** `calendar-event-generator/scripts/build-ics.mjs` writes the skill name into the `PRODID` and `UID` values of each calendar file. Changing those values could duplicate events on the next import, and the script would no longer recognize the files that it made before.
-* **Three skills write their name into user files or repositories.**
+* **Four skills write their name into user files or repositories.**
   * `readability-editor` and `ja-polisher` insert `TODO(<skill-name>)` comments, so a search for old comments still needs the old name.
   * `gh-sync-with-main/scripts/update-branch-from-main.mjs` labels its stash `gh-sync-with-main-<timestamp>`, so a stash left behind by a stopped sync keeps the old name.
+  * The `ja-writing-guard` hook examples, and the `@~/.claude/skills/ja-writing-guard/ALWAYS.md` import line, are copied into personal settings and rules files with the skill path in them, so a renamed folder breaks those hooks and imports until the user updates the path.
 * **`ai-commit` has the most references.** In this repository, `AGENTS.md`, `README.md`, `.claude/settings.json`, `.github/workflows/test.yaml`, and the skill text of `pr-auditor`, `gh-fix-ci`, `gh-pr-generator`, `gh-address-comments`, and `skill-allowlist-syncer` name it.
   Personal rules files outside the repository, such as a global `~/.claude/CLAUDE.md`, name it too.
 
 
 ### Rollout after approval
 
-* [ ] Rename the 36 folders with `git mv`, and update the `name` field in each `SKILL.md`.
+* [ ] Rename the 37 folders with `git mv`, and update the `name` field in each `SKILL.md`.
 * [ ] Update every reference in skill text, scripts, tests, `agents/openai.yaml` files and their default prompts (such as `$gh-sync-with-main`), and the test workflow, except the calendar `PRODID` and `UID` values.
 * [ ] Update the `calendar-event-generator` paths in the `place-files.sh` script of each calendar eval, so they match the renamed folder.
 * [ ] Update the README tables, examples, and requirements.
