@@ -63,4 +63,4 @@
 
 詳しい作り方（会話学習・3問クイック作成・過去の文3〜5通からの分析）は `references/make-profile.md` を参照する。
 
-<!-- Modified from AnIT012/nihongo v3.2.1 (MIT): names the Node.js scripts of ja-writing-guard instead of the upstream Python scripts. -->
+<!-- AnIT012/nihongo v3.2.1（MIT）から変更：元の Python スクリプトの代わりに ja-writing-guard の Node.js スクリプトを示す。 -->

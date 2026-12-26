@@ -66,4 +66,4 @@
 * 表記の揺れを直す際は、固有名詞・公式名称・引用文を勝手に変更しない。
 * 日付と曜日、時刻などが食い違っている時は、正しい方を勝手に選ばず、食い違いを伝える。
 
-<!-- Modified from AnIT012/nihongo v3.2.1 (MIT): names the Node.js scripts of ja-writing-guard instead of the upstream Python scripts. -->
+<!-- AnIT012/nihongo v3.2.1（MIT）から変更：元の Python スクリプトの代わりに ja-writing-guard の Node.js スクリプトを示す。 -->

@@ -1,4 +1,4 @@
-# nihongo Web版（ChatGPT / Claude の設定欄にそのまま貼る用）
+# ja-writing-guard Web版（ChatGPT / Claude の設定欄にそのまま貼る用）
 
 日本語で返事・文章・資料を作る時は次を守る。
 
@@ -15,3 +15,5 @@
 
 * 絶対に言わない表現：（例：させていただきます、ご査収のほど）
 * 避けたい癖：（例：理由の後ろに読点を打ちすぎない）
+
+<!-- AnIT012/nihongo v3.2.1（MIT）から変更：題名を nihongo から ja-writing-guard に変え、バージョン番号を外した。 -->

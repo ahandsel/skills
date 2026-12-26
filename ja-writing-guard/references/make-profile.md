@@ -162,4 +162,4 @@
   * すでに設定ファイルで管理している場合：`~/.claude/CLAUDE.md`、`AGENTS.md`、またはアプリの設定欄もそのまま尊重する（希望があれば `~/.nihongo/profile.md` へ移行してよい）。
 * **更新の仕方**：ファイルを書ける環境では必ず確認を取り、OK なら `~/.nihongo/profile.md` に反映する。すでにファイルがある場合は既存の `絶対に言わない表現` や各箱の指定を消さずに追記・更新する。書けない環境では、メモ本文と保存先（`~/.nihongo/profile.md`）を1行で返す。
 
-<!-- Modified from AnIT012/nihongo v3.2.1 (MIT): names the Node.js scripts of ja-writing-guard instead of the upstream Python scripts. -->
+<!-- AnIT012/nihongo v3.2.1（MIT）から変更：元の Python スクリプトの代わりに ja-writing-guard の Node.js スクリプトを示す。 -->
