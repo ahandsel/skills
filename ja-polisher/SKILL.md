@@ -1,6 +1,6 @@
 ---
 name: ja-polisher
-description: "Polish Japanese text without changing its meaning or facts. Docs mode, the default, edits Japanese Markdown docs for readability while keeping technical accuracy and terms. Humanize mode (--humanize) rewrites AI-drafted Japanese into natural prose without Markdown, template phrasing, or hedging, and returns only the text. Use to polish, simplify, or humanize Japanese docs or drafts. Use readability-editor for English docs and ja-ux-copy-writer for UI strings. 使用トリガー: '日本語を読みやすくして', 'AI 臭さを消して'"
+description: "Polish Japanese text without changing its meaning or facts. Docs mode, the default, edits Japanese Markdown docs for readability while keeping technical accuracy and terms. Humanize mode (--humanize) rewrites AI-drafted Japanese into natural prose without Markdown, template phrasing, or hedging, and returns only the text. Use to polish, simplify, or humanize Japanese docs or drafts. Use readability-editor for English docs, ja-ux-copy-writer for UI strings, and ja-writing-guard to write, translate, or reply in Japanese or to keep a personal writing style. 使用トリガー: '日本語を読みやすくして', 'AI 臭さを消して'"
 license: MIT
 ---
 
