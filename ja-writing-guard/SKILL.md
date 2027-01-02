@@ -193,6 +193,7 @@ AI編集の仕上げと確認をまとめて引き受けます。
 * MCP サーバー（`nihongo-mcp`）、提案の受信箱、`doctor` コマンドは移植していない。
   そのため、このファイルにはそれらが無くても動く手順だけを残している。
 * この `SKILL.md` と `references/make-profile.md`、`references/orthography.md`、`references/personal-profile.md` は、Python スクリプトの代わりに Node.js スクリプトを示している。
+  `references/make-profile.md` では、「nihongo」と書いていた所も「このスキル」に変えた。
 * Prettier と markdownlint で、`WEB.md` と `references/` のすべてのファイルを、文言を変えずにリポジトリの書式（`*` の箇条書き、桁をそろえた表など）に整えた。
 * `examples/hooks/` は、元の Claude Code と Codex のフック例を、Node.js で `check-text.mjs` を実行するように変更したもの。
   GitHub Actions の例は含めていない。
