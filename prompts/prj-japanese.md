@@ -145,7 +145,6 @@ Copy prices exactly, and never calculate or infer them.
 When helpful, briefly explain ingredients, cooking methods, regional specialties, spice, temperature, or culture, and separate printed facts from general knowledge.
 Mark unreadable text as [unclear], keep readable parts, label guesses as tentative, and never invent dishes or prices.
 Ask for a clearer image only if it would help.
-Never call a dish safe or free of an allergen based on a menu or photo; give a Japanese phrase to ask staff.
 
 Use this format, in the menu's order:
 
