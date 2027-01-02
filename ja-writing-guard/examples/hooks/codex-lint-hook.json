@@ -1,0 +1,25 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ~/.agents/skills/ja-writing-guard/scripts/check-text.mjs lint --hook"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ~/.agents/skills/ja-writing-guard/scripts/check-text.mjs lint --hook"
+          }
+        ]
+      }
+    ]
+  }
+}

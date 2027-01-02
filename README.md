@@ -59,6 +59,7 @@ Pick another skill from the tables below, and see [Install](#install) for projec
 | [general-en-polisher](general-en-polisher/)       | Polish Markdown prose: straight quotes, no contractions, the Oxford comma, sentence case headings, and hyphens.                 |
 | [ja-polisher](ja-polisher/)                       | Polish Japanese docs for readability, or rewrite AI-drafted Japanese so it reads as if a person wrote it.                       |
 | [ja-ux-copy-writer](ja-ux-copy-writer/)           | Write Japanese UX copy from English strings and context, as ranked candidates or a filled table.                                |
+| [ja-writing-guard](ja-writing-guard/)             | Write and polish Japanese that fits the reader and medium, without invented facts or meaning drift, in the writer's own voice.  |
 | [link-polisher](link-polisher/)                   | Rewrite raw Figma and GitHub URLs in Markdown as links labeled with the file name or issue title.                               |
 | [md-heading-fixer](md-heading-fixer/)             | Normalize a Markdown file to one H1 and a gap-free heading outline.                                                             |
 | [md-ref-linker](md-ref-linker/)                   | Convert inline Markdown links to reference links, with one sorted definition block per section.                                 |
